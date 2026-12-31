@@ -1,0 +1,22 @@
+# There is no ARM64EC for 32-bit code, so these are x86 and run in FEX.
+[binaries]
+c = 'i686-w64-mingw32-clang'
+cpp = 'i686-w64-mingw32-clang++'
+ar = 'i686-w64-mingw32-ar'
+strip = 'i686-w64-mingw32-strip'
+windres = 'i686-w64-mingw32-windres'
+
+[properties]
+needs_exe_wrapper = true
+
+[built-in options]
+c_args = ['-msse', '-msse2']
+cpp_args = ['-msse', '-msse2', '-include', 'new', '-include', 'algorithm', '-DDXVK_HORIZON_NO_D3D9_UNMAPPING']  # Headers: same as the ARM64EC build. NO_D3D9_UNMAPPING: Wine allows one view per file mapping here and d3d9 maps many.
+# NO_D3D9_UNMAPPING: d3d9 maps many small views of one file mapping to save address space,
+# but Wine allows one view per memfd section here, so every second MapViewOfFile failed.
+
+[host_machine]
+system = 'windows'
+cpu_family = 'x86'
+cpu = 'i686'
+endian = 'little'

@@ -1,0 +1,5 @@
+[binaries]
+widl = 'arm64ec-w64-mingw32-widl'
+
+[built-in options]
+cpp_args = ['-march=armv8.2-a', '-include', 'exception', '-include', 'new', '-include', 'algorithm']  # std headers dxil-spirv and dxbc-spirv forget (libc++ 23)

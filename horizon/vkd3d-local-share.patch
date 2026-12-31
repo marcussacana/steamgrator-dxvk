@@ -1,0 +1,444 @@
+diff --git a/libs/vkd3d/command.c b/libs/vkd3d/command.c
+index e30a09a..e915b21 100644
+--- a/libs/vkd3d/command.c
++++ b/libs/vkd3d/command.c
+@@ -24181,6 +24181,14 @@ static void *d3d12_command_queue_submission_worker_main(void *userdata)
+             VKD3D_REGION_BEGIN(queue_execute);
+             cookie = vkd3d_queue_timeline_trace_register_generic_region(&queue->device->queue_timeline_trace, "EXECUTE");
+ 
++#ifdef _WIN32
++            if (queue->device->local_shares)
++            {
++                d3d12_command_queue_flush_waiters(queue, 0u);
++                d3d12_local_share_update_all(queue->device, queue->vkd3d_queue);
++            }
++#endif
++
+             memset(&transition_cmd, 0, sizeof(transition_cmd));
+             transition_cmd.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO;
+ 
+diff --git a/libs/vkd3d/device.c b/libs/vkd3d/device.c
+index 6c713c9..e8f67df 100644
+--- a/libs/vkd3d/device.c
++++ b/libs/vkd3d/device.c
+@@ -4679,6 +4679,7 @@ static void d3d12_device_destroy(struct d3d12_device *device)
+     VK_CALL(vkDestroyDevice(device->vk_device, NULL));
+     rwlock_destroy(&device->fragment_output_lock);
+     rwlock_destroy(&device->vertex_input_lock);
++    pthread_mutex_destroy(&device->local_share_mutex);
+     pthread_mutex_destroy(&device->mutex);
+     d3d12_device_close_kmt(device);
+     if (device->parent)
+@@ -7138,6 +7139,12 @@ static HRESULT STDMETHODCALLTYPE d3d12_device_OpenSharedHandle(d3d12_device_ifac
+         heap_props.CreationNodeMask = 0;
+         heap_props.VisibleNodeMask = 0;
+ 
++        if ((hr = d3d12_local_share_open(device, handle, &resource)) != S_FALSE)
++        {
++            *object = NULL;
++            return FAILED(hr) ? hr : return_interface(&resource->ID3D12Resource_iface, &IID_ID3D12Resource, riid, object);
++        }
++
+         if (SUCCEEDED(hr = d3d12_device_open_resource_descriptor(device, handle, &desc)))
+         {
+             if (FAILED(hr = d3d12_resource_create_committed(device, &desc, &heap_props,
+@@ -10468,6 +10475,7 @@ static HRESULT d3d12_device_init(struct d3d12_device *device,
+         goto out_free_instance;
+     }
+ 
++    pthread_mutex_init(&device->local_share_mutex, NULL);
+     spinlock_init(&device->low_latency_swapchain_spinlock);
+ 
+     device->ID3D12DeviceExt_iface.lpVtbl = &d3d12_device_vkd3d_ext_vtbl;
+diff --git a/libs/vkd3d/meson.build b/libs/vkd3d/meson.build
+index 477b366..dfa6474 100644
+--- a/libs/vkd3d/meson.build
++++ b/libs/vkd3d/meson.build
+@@ -73,6 +73,7 @@ vkd3d_src = [
+   'device.c',
+   'device_vkd3d_ext.c',
+   'heap.c',
++  'local_share.c',
+   'memory.c',
+   'meta.c',
+   'meta_commands.c',
+diff --git a/libs/vkd3d/resource.c b/libs/vkd3d/resource.c
+index c36bfe9..3a39cb4 100644
+--- a/libs/vkd3d/resource.c
++++ b/libs/vkd3d/resource.c
+@@ -3825,6 +3825,11 @@ static void d3d12_resource_destroy(struct d3d12_resource *resource, struct d3d12
+     if (resource->flags & VKD3D_RESOURCE_RESERVED)
+         d3d12_resource_wait_for_sparse_init(resource);
+ 
++#ifdef _WIN32
++    if (resource->is_local_share)
++        d3d12_local_share_close(device, resource);
++#endif
++
+     d3d_destruction_notifier_free(&resource->destruction_notifier);
+ 
+     vkd3d_view_map_destroy(&resource->view_map, resource->device);
+diff --git a/libs/vkd3d/vkd3d_private.h b/libs/vkd3d/vkd3d_private.h
+index 9616a3a..f337cde 100644
+--- a/libs/vkd3d/vkd3d_private.h
++++ b/libs/vkd3d/vkd3d_private.h
+@@ -1138,6 +1138,7 @@ struct d3d12_resource
+     VkImageLayout common_layout;
+     D3D12_RESOURCE_STATES initial_state;
+     uint32_t initial_layout_transition;
++    bool is_local_share;
+ 
+ #ifdef VKD3D_ENABLE_BREADCRUMBS
+     bool initial_layout_transition_validate_only;
+@@ -2794,6 +2795,10 @@ struct vkd3d_initial_transition
+     };
+ };
+ 
++HRESULT d3d12_local_share_open(struct d3d12_device *device, HANDLE handle, struct d3d12_resource **resource);
++void d3d12_local_share_close(struct d3d12_device *device, struct d3d12_resource *resource);
++void d3d12_local_share_update_all(struct d3d12_device *device, struct vkd3d_queue *queue);
++
+ bool vk_image_memory_barrier_for_initial_transition(const struct d3d12_resource *resource,
+         VkImageMemoryBarrier2 *barrier);
+ 
+@@ -5461,6 +5466,8 @@ struct d3d12_device
+ 
+     pthread_mutex_t mutex;
+     pthread_mutex_t global_submission_mutex;
++    pthread_mutex_t local_share_mutex;
++    struct d3d12_local_share *local_shares;
+     spinlock_t low_latency_swapchain_spinlock;
+ 
+     VkPhysicalDeviceMemoryProperties memory_properties;
+diff --git a/libs/vkd3d/local_share.c b/libs/vkd3d/local_share.c
+new file mode 100644
+index 0000000..36ccd0e
+--- /dev/null
++++ b/libs/vkd3d/local_share.c
+@@ -0,0 +1,326 @@
++/*
++ * Textures shared by D3D11 in the same process, for drivers that can't share memory (Switch 2).
++ * DXVK keeps the contents in system memory (d3d11_local_share.cpp), they are uploaded before
++ * each submission if they changed.
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ */
++
++#define VKD3D_DBG_CHANNEL VKD3D_DBG_CHANNEL_API
++
++#include "vkd3d_private.h"
++
++#ifdef _WIN32
++
++/* Also declared in DXVK, d3d11_local_share.h */
++struct SteamgratorSharedTexture
++{
++    UINT Width;
++    UINT Height;
++    DXGI_FORMAT Format;
++    UINT BindFlags;
++    UINT64 Size;
++};
++
++typedef BOOL (__cdecl *PFN_SteamgratorSharedTextureGetDesc)(HANDLE, struct SteamgratorSharedTexture *);
++typedef UINT64 (__cdecl *PFN_SteamgratorSharedTextureRead)(HANDLE, UINT64, void *, UINT64);
++
++struct d3d12_local_share
++{
++    struct d3d12_local_share *next;
++    struct d3d12_resource *resource;
++    HANDLE handle;
++    PFN_SteamgratorSharedTextureRead read;
++    UINT64 size;
++    UINT64 generation;
++
++    VkCommandPool vk_command_pool;
++    unsigned int slot_index;
++    struct
++    {
++        VkBuffer vk_buffer;
++        struct vkd3d_device_memory_allocation memory;
++        void *data;
++        VkCommandBuffer vk_command_buffer;
++        VkFence vk_fence;
++        bool pending;
++    } slots[2];
++};
++
++static void d3d12_local_share_free(struct d3d12_local_share *share, struct d3d12_device *device)
++{
++    const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
++    unsigned int i;
++
++    for (i = 0; i < ARRAY_SIZE(share->slots); i++)
++    {
++        if (share->slots[i].pending)
++            VK_CALL(vkWaitForFences(device->vk_device, 1, &share->slots[i].vk_fence, VK_TRUE, UINT64_MAX));
++        VK_CALL(vkDestroyFence(device->vk_device, share->slots[i].vk_fence, NULL));
++        VK_CALL(vkDestroyBuffer(device->vk_device, share->slots[i].vk_buffer, NULL));
++        vkd3d_free_device_memory(device, &share->slots[i].memory);
++    }
++
++    VK_CALL(vkDestroyCommandPool(device->vk_device, share->vk_command_pool, NULL));
++    vkd3d_free(share);
++}
++
++static HRESULT d3d12_local_share_init(struct d3d12_local_share *share, struct d3d12_device *device)
++{
++    const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
++    VkCommandBufferAllocateInfo allocate_info;
++    VkCommandPoolCreateInfo pool_info;
++    VkFenceCreateInfo fence_info;
++    unsigned int i;
++    VkResult vr;
++    HRESULT hr;
++
++    memset(&pool_info, 0, sizeof(pool_info));
++    pool_info.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
++    pool_info.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
++    pool_info.queueFamilyIndex = device->queue_families[VKD3D_QUEUE_FAMILY_GRAPHICS]->vk_family_index;
++    if ((vr = VK_CALL(vkCreateCommandPool(device->vk_device, &pool_info, NULL, &share->vk_command_pool))))
++        return hresult_from_vk_result(vr);
++
++    memset(&allocate_info, 0, sizeof(allocate_info));
++    allocate_info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
++    allocate_info.commandPool = share->vk_command_pool;
++    allocate_info.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
++    allocate_info.commandBufferCount = 1;
++
++    memset(&fence_info, 0, sizeof(fence_info));
++    fence_info.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
++
++    for (i = 0; i < ARRAY_SIZE(share->slots); i++)
++    {
++        if (FAILED(hr = vkd3d_create_buffer_explicit_usage(device, VK_BUFFER_USAGE_2_TRANSFER_SRC_BIT_KHR,
++                share->size, "local-share", &share->slots[i].vk_buffer)))
++            return hr;
++        if (FAILED(hr = vkd3d_allocate_internal_buffer_memory(device, share->slots[i].vk_buffer,
++                VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, &share->slots[i].memory)))
++            return hr;
++        if ((vr = VK_CALL(vkMapMemory(device->vk_device, share->slots[i].memory.vk_memory,
++                0, VK_WHOLE_SIZE, 0, &share->slots[i].data)))
++                || (vr = VK_CALL(vkAllocateCommandBuffers(device->vk_device, &allocate_info, &share->slots[i].vk_command_buffer)))
++                || (vr = VK_CALL(vkCreateFence(device->vk_device, &fence_info, NULL, &share->slots[i].vk_fence))))
++            return hresult_from_vk_result(vr);
++    }
++
++    return S_OK;
++}
++
++/* S_FALSE if the handle isn't one of these */
++HRESULT d3d12_local_share_open(struct d3d12_device *device, HANDLE handle, struct d3d12_resource **resource)
++{
++    PFN_SteamgratorSharedTextureGetDesc get_desc;
++    struct SteamgratorSharedTexture texture;
++    D3D12_HEAP_PROPERTIES heap_props;
++    struct d3d12_local_share *share;
++    D3D12_RESOURCE_DESC1 desc;
++    HMODULE d3d11;
++    HRESULT hr;
++
++    if (!(d3d11 = GetModuleHandleA("d3d11.dll"))
++            || !(get_desc = (void *)GetProcAddress(d3d11, "SteamgratorSharedTextureGetDesc"))
++            || !get_desc(handle, &texture))
++        return S_FALSE;
++
++    if (!(share = vkd3d_calloc(1, sizeof(*share))))
++        return E_OUTOFMEMORY;
++
++    share->handle = handle;
++    share->read = (void *)GetProcAddress(d3d11, "SteamgratorSharedTextureRead");
++    share->size = texture.Size;
++
++    memset(&heap_props, 0, sizeof(heap_props));
++    heap_props.Type = D3D12_HEAP_TYPE_DEFAULT;
++
++    memset(&desc, 0, sizeof(desc));
++    desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
++    desc.Width = texture.Width;
++    desc.Height = texture.Height;
++    desc.DepthOrArraySize = 1;
++    desc.MipLevels = 1;
++    desc.Format = texture.Format;
++    desc.SampleDesc.Count = 1;
++    desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS;
++    if (texture.BindFlags & D3D11_BIND_RENDER_TARGET)
++        desc.Flags |= D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
++    if (texture.BindFlags & D3D11_BIND_UNORDERED_ACCESS)
++        desc.Flags |= D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
++
++    if (FAILED(hr = d3d12_local_share_init(share, device))
++            || FAILED(hr = d3d12_resource_create_committed(device, &desc, &heap_props,
++            D3D12_HEAP_FLAG_NONE, D3D12_RESOURCE_STATE_COMMON, NULL, 0, NULL, NULL, resource)))
++    {
++        WARN("Failed to open shared texture, hr %#x.\n", hr);
++        d3d12_local_share_free(share, device);
++        return hr;
++    }
++
++    share->resource = *resource;
++    (*resource)->is_local_share = true;
++
++    pthread_mutex_lock(&device->local_share_mutex);
++    share->next = device->local_shares;
++    device->local_shares = share;
++    pthread_mutex_unlock(&device->local_share_mutex);
++
++    INFO("Opened a D3D11 texture through system memory, %ux%u, format %#x.\n",
++            texture.Width, texture.Height, texture.Format);
++    return S_OK;
++}
++
++void d3d12_local_share_close(struct d3d12_device *device, struct d3d12_resource *resource)
++{
++    struct d3d12_local_share **entry, *share;
++
++    pthread_mutex_lock(&device->local_share_mutex);
++    for (entry = &device->local_shares; (share = *entry); entry = &share->next)
++    {
++        if (share->resource == resource)
++        {
++            *entry = share->next;
++            break;
++        }
++    }
++    pthread_mutex_unlock(&device->local_share_mutex);
++
++    if (share)
++        d3d12_local_share_free(share, device);
++}
++
++static void d3d12_local_share_upload(struct d3d12_local_share *share, struct vkd3d_queue *queue)
++{
++    struct d3d12_resource *resource = share->resource;
++    struct d3d12_device *device = resource->device;
++    const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
++    struct vkd3d_format_footprint footprint;
++    VkCommandBufferSubmitInfo cmd_info;
++    VkCopyBufferToImageInfo2 copy_info;
++    VkCommandBufferBeginInfo begin_info;
++    VkImageMemoryBarrier2 barrier;
++    VkBufferImageCopy2 regions[3];
++    VkDependencyInfo dep_info;
++    VkSubmitInfo2 submit_info;
++    VkDeviceSize offset = 0;
++    VkCommandBuffer cmd;
++    VkQueue vk_queue;
++    UINT64 generation;
++    unsigned int i;
++    VkResult vr;
++
++    i = share->slot_index;
++    if (share->slots[i].pending)
++    {
++        VK_CALL(vkWaitForFences(device->vk_device, 1, &share->slots[i].vk_fence, VK_TRUE, UINT64_MAX));
++        VK_CALL(vkResetFences(device->vk_device, 1, &share->slots[i].vk_fence));
++        share->slots[i].pending = false;
++    }
++
++    if ((generation = share->read(share->handle, share->generation, share->slots[i].data, share->size)) == share->generation)
++        return;
++    share->generation = generation;
++
++    memset(regions, 0, sizeof(regions));
++    for (i = 0; i < resource->format->plane_count; i++)
++    {
++        footprint = vkd3d_format_footprint_for_plane(resource->format, i);
++        regions[i].sType = VK_STRUCTURE_TYPE_BUFFER_IMAGE_COPY_2;
++        regions[i].bufferOffset = offset;
++        regions[i].imageSubresource.aspectMask = resource->format->plane_count > 1
++                ? VK_IMAGE_ASPECT_PLANE_0_BIT << i : resource->format->vk_aspect_mask;
++        regions[i].imageSubresource.layerCount = 1;
++        regions[i].imageExtent.width = resource->desc.Width >> footprint.subsample_x_log2;
++        regions[i].imageExtent.height = resource->desc.Height >> footprint.subsample_y_log2;
++        regions[i].imageExtent.depth = 1;
++        offset += (VkDeviceSize)DIV_ROUND_UP(regions[i].imageExtent.width, footprint.block_width) *
++                DIV_ROUND_UP(regions[i].imageExtent.height, footprint.block_height) * footprint.block_byte_count;
++    }
++
++    if (offset != share->size)
++    {
++        ERR("Unexpected size %"PRIu64" for format %#x, expected %"PRIu64".\n", share->size, resource->desc.Format, offset);
++        return;
++    }
++
++    cmd = share->slots[share->slot_index].vk_command_buffer;
++    memset(&begin_info, 0, sizeof(begin_info));
++    begin_info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
++    begin_info.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
++    VK_CALL(vkResetCommandBuffer(cmd, 0));
++    VK_CALL(vkBeginCommandBuffer(cmd, &begin_info));
++
++    memset(&dep_info, 0, sizeof(dep_info));
++    dep_info.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
++    dep_info.imageMemoryBarrierCount = 1;
++    dep_info.pImageMemoryBarriers = &barrier;
++
++    vk_image_memory_barrier_for_initial_transition(resource, &barrier);
++    /* Keeps the layout unless this is the first use, then the usual transition must not run anymore. */
++    if (!vkd3d_atomic_uint32_exchange_explicit(&resource->initial_layout_transition, 0, vkd3d_memory_order_relaxed))
++        barrier.oldLayout = barrier.newLayout;
++    barrier.srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
++    barrier.srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT;
++    barrier.dstStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
++    barrier.dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
++    VK_CALL(vkCmdPipelineBarrier2(cmd, &dep_info));
++
++    memset(&copy_info, 0, sizeof(copy_info));
++    copy_info.sType = VK_STRUCTURE_TYPE_COPY_BUFFER_TO_IMAGE_INFO_2;
++    copy_info.srcBuffer = share->slots[share->slot_index].vk_buffer;
++    copy_info.dstImage = resource->res.vk_image;
++    copy_info.dstImageLayout = barrier.newLayout;
++    copy_info.regionCount = resource->format->plane_count;
++    copy_info.pRegions = regions;
++    VK_CALL(vkCmdCopyBufferToImage2(cmd, &copy_info));
++
++    barrier.oldLayout = barrier.newLayout;
++    barrier.srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
++    barrier.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
++    barrier.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
++    barrier.dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
++    VK_CALL(vkCmdPipelineBarrier2(cmd, &dep_info));
++    VK_CALL(vkEndCommandBuffer(cmd));
++
++    memset(&cmd_info, 0, sizeof(cmd_info));
++    cmd_info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO;
++    cmd_info.commandBuffer = cmd;
++    memset(&submit_info, 0, sizeof(submit_info));
++    submit_info.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2;
++    submit_info.commandBufferInfoCount = 1;
++    submit_info.pCommandBufferInfos = &cmd_info;
++
++    if (!(vk_queue = vkd3d_queue_acquire(queue)))
++        return;
++    vr = VK_CALL(vkQueueSubmit2(vk_queue, 1, &submit_info, share->slots[share->slot_index].vk_fence));
++    vkd3d_queue_release(queue);
++
++    if (vr)
++    {
++        ERR("Failed to submit shared texture upload, vr %d.\n", vr);
++        return;
++    }
++
++    share->slots[share->slot_index].pending = true;
++    share->slot_index = (share->slot_index + 1) % ARRAY_SIZE(share->slots);
++}
++
++/* The caller has already made the queue wait for pending memory clears. */
++void d3d12_local_share_update_all(struct d3d12_device *device, struct vkd3d_queue *queue)
++{
++    struct d3d12_local_share *share;
++
++    if (queue->vk_family_index != device->queue_families[VKD3D_QUEUE_FAMILY_GRAPHICS]->vk_family_index)
++        return;
++
++    pthread_mutex_lock(&device->local_share_mutex);
++    for (share = device->local_shares; share; share = share->next)
++        d3d12_local_share_upload(share, queue);
++    pthread_mutex_unlock(&device->local_share_mutex);
++}
++
++#endif
