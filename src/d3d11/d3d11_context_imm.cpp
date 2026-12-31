@@ -308,12 +308,21 @@ namespace dxvk {
     pResource->GetType(&resourceDim);
 
     if (likely(resourceDim == D3D11_RESOURCE_DIMENSION_BUFFER)) {
-      return MapBuffer(
-        static_cast<D3D11Buffer*>(pResource),
-        MapType, MapFlags, pMappedResource);
+      auto buffer = static_cast<D3D11Buffer*>(pResource);
+      if (MapType != D3D11_MAP_WRITE_NO_OVERWRITE)
+        m_mapShadow.flush(buffer->GetCookie());
+      HRESULT hr = MapBuffer(buffer, MapType, MapFlags, pMappedResource);
+      if (hr == S_OK)
+        m_mapShadow.map(buffer->GetCookie(), pResource, 0, MapType, buffer->Desc()->ByteWidth, pMappedResource);
+      return hr;
     } else {
-      return MapImage(GetCommonTexture(pResource),
-        Subresource, MapType, MapFlags, pMappedResource);
+      auto texture = GetCommonTexture(pResource);
+      HRESULT hr = MapImage(texture, Subresource, MapType, MapFlags, pMappedResource);
+      if (hr == S_OK && pMappedResource) {
+        auto layout = texture->GetSubresourceLayout(lookupFormatInfo(texture->GetPackedFormat())->aspectMask, Subresource);
+        m_mapShadow.map(0, pResource, Subresource, MapType, layout.Size, pMappedResource);
+      }
+      return hr;
     }
   }
   
@@ -321,6 +330,18 @@ namespace dxvk {
   void STDMETHODCALLTYPE D3D11ImmediateContext::Unmap(
           ID3D11Resource*             pResource,
           UINT                        Subresource) {
+    if (unlikely(m_mapShadow.active() && pResource)) {
+      D3D10DeviceLock lock = LockContext();
+      D3D11_RESOURCE_DIMENSION resourceDim = D3D11_RESOURCE_DIMENSION_UNKNOWN;
+      pResource->GetType(&resourceDim);
+      if (resourceDim == D3D11_RESOURCE_DIMENSION_BUFFER) {
+        auto buffer = static_cast<D3D11Buffer*>(pResource);
+        m_mapShadow.unmap(buffer->GetCookie(), pResource, 0, buffer->GetBuffer());
+      } else {
+        m_mapShadow.unmap(0, pResource, Subresource);
+      }
+    }
+
     // Since it is very uncommon for images to be mapped compared
     // to buffers, we count the currently mapped images in order
     // to avoid a virtual method call in the common case.
@@ -753,6 +774,8 @@ namespace dxvk {
           UINT                          Length,
     const void*                         pSrcData,
           UINT                          CopyFlags) {
+    m_mapShadow.flush(pDstBuffer->GetCookie());
+
     void* mapPtr = nullptr;
 
     if (likely(CopyFlags != D3D11_COPY_NO_OVERWRITE)) {
@@ -951,6 +974,9 @@ namespace dxvk {
 
 
   void D3D11ImmediateContext::EmitCsChunk(DxvkCsChunkRef&& chunk) {
+    // Draws in this chunk may use buffers whose updates are still waiting
+    m_mapShadow.flush();
+
     // Flush init commands so that the CS thread
     // can processe them before the first use.
     m_parent->FlushInitCommands();
@@ -1114,6 +1140,14 @@ namespace dxvk {
 
     // Unbind unused resources
     ApplyDirtyNullBindings();
+
+    if (unlikely(!m_device->features().khrExternalMemoryWin32)) {
+      for (auto& share : D3D11LocalShare::GetAll(m_device.ptr())) {
+        EmitCs<false>([cShare = std::move(share)] (DxvkContext* ctx) {
+          cShare->CopyIfChanged(ctx);
+        });
+      }
+    }
 
     // Signal the submission fence and flush the command list
     uint64_t submissionId = ++m_submissionId;

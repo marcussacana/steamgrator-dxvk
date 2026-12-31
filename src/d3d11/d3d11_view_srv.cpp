@@ -169,6 +169,12 @@ namespace dxvk {
       if (texture->GetPlaneCount() > 1)
         viewInfo.aspects = vk::getPlaneAspect(GetPlaneSlice(pDesc));
 
+      // Without the largest levels, a view of only those gets the largest one there is
+      uint32_t mipEnd = texture->ClampImageMipLevel(viewInfo.mipIndex + viewInfo.mipCount);
+
+      viewInfo.mipIndex = std::min(texture->ClampImageMipLevel(viewInfo.mipIndex), texture->GetImage()->info().mipLevels - 1u);
+      viewInfo.mipCount = std::max(mipEnd, viewInfo.mipIndex + 1u) - viewInfo.mipIndex;
+
       // Populate view info struct
       m_info.Image.Aspects   = viewInfo.aspects;
       m_info.Image.MinLevel  = viewInfo.mipIndex;
@@ -178,7 +184,18 @@ namespace dxvk {
 
       // Create the underlying image view object
       m_imageView = texture->GetImage()->createView(viewInfo);
+      m_firstLevel = texture->GetFirstLevel();
     }
+  }
+
+
+  Rc<DxvkImageView> D3D11ShaderResourceView::GetPartialImageView() const {
+    DxvkImageViewKey viewInfo = m_imageView->info();
+    uint32_t mipEnd = viewInfo.mipIndex + viewInfo.mipCount;
+
+    viewInfo.mipIndex = std::min<uint32_t>(m_firstLevel->load(), m_imageView->image()->info().mipLevels - 1u);
+    viewInfo.mipCount = std::max(mipEnd, viewInfo.mipIndex + 1u) - viewInfo.mipIndex;
+    return m_imageView->image()->createView(viewInfo);
   }
   
   

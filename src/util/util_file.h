@@ -76,6 +76,8 @@ namespace dxvk::util {
 
     File(const std::string& path, FileFlags flags);
 
+    explicit File(Rc<FileIface> impl);
+
     File(File&& other);
 
     File& operator = (File&& other);

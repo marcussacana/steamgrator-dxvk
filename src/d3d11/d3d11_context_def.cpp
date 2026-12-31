@@ -216,7 +216,30 @@ namespace dxvk {
 
     if (unlikely(!pResource || !pMappedResource))
       return E_INVALIDARG;
-    
+
+    HRESULT hr = MapUnshadowed(pResource, Subresource, MapType, MapFlags, pMappedResource);
+    if (hr == S_OK) {
+      D3D11_RESOURCE_DIMENSION resourceDim;
+      pResource->GetType(&resourceDim);
+      if (resourceDim == D3D11_RESOURCE_DIMENSION_BUFFER) {
+        auto buffer = static_cast<D3D11Buffer*>(pResource);
+        m_mapShadow.map(buffer->GetCookie(), pResource, 0, MapType, buffer->Desc()->ByteWidth, pMappedResource);
+      } else {
+        auto texture = GetCommonTexture(pResource);
+        auto layout = texture->GetSubresourceLayout(lookupFormatInfo(texture->GetPackedFormat())->aspectMask, Subresource);
+        m_mapShadow.map(0, pResource, Subresource, MapType, layout.Size, pMappedResource);
+      }
+    }
+    return hr;
+  }
+
+
+  HRESULT D3D11DeferredContext::MapUnshadowed(
+          ID3D11Resource*             pResource,
+          UINT                        Subresource,
+          D3D11_MAP                   MapType,
+          UINT                        MapFlags,
+          D3D11_MAPPED_SUBRESOURCE*   pMappedResource) {
     if (likely(MapType == D3D11_MAP_WRITE_DISCARD)) {
       D3D11_RESOURCE_DIMENSION resourceDim;
       pResource->GetType(&resourceDim);
@@ -256,7 +279,14 @@ namespace dxvk {
   void STDMETHODCALLTYPE D3D11DeferredContext::Unmap(
           ID3D11Resource*             pResource,
           UINT                        Subresource) {
-    // No-op, updates are committed in Map
+    // Updates are committed in Map; the shadow still has to reach the resource
+    if (unlikely(m_mapShadow.active() && pResource)) {
+      D3D10DeviceLock lock = LockContext();
+      D3D11_RESOURCE_DIMENSION resourceDim = D3D11_RESOURCE_DIMENSION_UNKNOWN;
+      pResource->GetType(&resourceDim);
+      m_mapShadow.unmap(resourceDim == D3D11_RESOURCE_DIMENSION_BUFFER
+        ? static_cast<D3D11Buffer*>(pResource)->GetCookie() : 0, pResource, Subresource);
+    }
   }
   
   

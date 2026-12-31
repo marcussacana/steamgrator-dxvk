@@ -527,6 +527,8 @@ namespace dxvk::hud {
     Rc<DxvkDevice>                    m_device;
     VkPhysicalDeviceMemoryProperties  m_memory;
     DxvkMemoryStats                   m_heaps[VK_MAX_MEMORY_HEAPS];
+    dxvk::high_resolution_clock::time_point m_lastLog = { };
+    uint64_t m_lastLogIdle = 0u;
 
   };
 

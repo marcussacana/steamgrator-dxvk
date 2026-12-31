@@ -31,7 +31,20 @@ namespace dxvk {
     m_info.usage |= VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
 
     // Create and assign actual buffer resource
-    assignStorage(allocateStorage());
+    // Steamgrator: fail here when out of memory, not on a null pointer later
+    Rc<DxvkResourceAllocation> storage;
+
+    try {
+      storage = allocateStorage();
+
+      if (!storage)
+        throw DxvkError("DxvkBuffer: Out of memory");
+    } catch (const DxvkError&) {
+      m_allocator->unregisterResource(this);
+      throw;
+    }
+
+    assignStorage(std::move(storage));
   }
 
 

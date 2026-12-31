@@ -5,6 +5,8 @@
 #include "d3d11_device.h"
 #include "d3d11_shader.h"
 
+#include "../dxvk/dxvk_shader_spill.h"
+
 namespace dxvk {
 
   class D3D11ShaderConverter : public DxvkIrShaderConverter {
@@ -18,15 +20,17 @@ namespace dxvk {
             size_t                  BytecodeLength,
             bool                    LowerIcb)
     : m_key(ShaderKey), m_info(ModuleInfo), m_lowerIcb(LowerIcb) {
-      m_dxbc.resize(BytecodeLength);
-      std::memcpy(m_dxbc.data(), pShaderBytecode, BytecodeLength);
+      m_code = DxvkShaderSpill::getInstance().store(pShaderBytecode, BytecodeLength);
     }
 
-    ~D3D11ShaderConverter() { }
+    ~D3D11ShaderConverter() {
+      DxvkShaderSpill::getInstance().release(m_code);
+    }
 
     void convertShader(
             dxbc_spv::ir::Builder&    builder) {
       auto debugName = m_key.toString();
+      const auto& dxbc = getCode();
 
       dxbc_spv::dxbc::Converter::Options options = { };
       options.name = debugName.c_str();
@@ -39,7 +43,7 @@ namespace dxvk {
       options.classInstanceRegisterIndex = D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT + 1u;
       options.limitTessFactor = true;
 
-      dxbc_spv::dxbc::Container container(m_dxbc.data(), m_dxbc.size());
+      dxbc_spv::dxbc::Container container(dxbc.data(), dxbc.size());
 
       dxbc_spv::dxbc::ShaderInfo shaderInfo =
         dxbc_spv::dxbc::Parser(container.getCodeChunk()).getShaderInfo();
@@ -81,8 +85,9 @@ namespace dxvk {
     }
 
     void dumpSource(const std::string& path) const {
+      const auto& dxbc = getCode();
       std::ofstream file(str::topath(str::format(path, "/", m_key.toString(), ".dxbc").c_str()).c_str(), std::ios_base::trunc | std::ios_base::binary);
-      file.write(reinterpret_cast<const char*>(m_dxbc.data()), m_dxbc.size());
+      file.write(reinterpret_cast<const char*>(dxbc.data()), dxbc.size());
     }
 
     std::string getDebugName() const {
@@ -91,12 +96,20 @@ namespace dxvk {
 
   private:
 
-    std::vector<uint8_t> m_dxbc;
+    // Only used with the lock of the shader that owns this converter
+    mutable DxvkShaderSpill::Entry m_code;
 
     DxvkShaderHash          m_key;
     DxvkIrShaderCreateInfo  m_info;
 
     bool                    m_lowerIcb = false;
+
+    const std::vector<uint8_t>& getCode() const {
+      if (!DxvkShaderSpill::getInstance().load(m_code))
+        throw DxvkError(str::format("Failed to read shader: ", m_key.toString()));
+
+      return m_code.data;
+    }
 
   };
 

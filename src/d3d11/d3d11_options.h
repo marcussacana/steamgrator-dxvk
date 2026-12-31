@@ -78,6 +78,14 @@ namespace dxvk {
     /// performs the required shader and resolve fixups.
     bool disableMsaa = false;
 
+    /// Leaves out the mip levels of plain textures that are wider or
+    /// higher than this, in pixels, to save memory. 0: keeps them all.
+    int32_t maxTextureSize = 0;
+
+    /// Same, for all plain textures: the size to keep, in percent of
+    /// the width and height. Uses the closest mip level that fits.
+    int32_t textureScale = 100;
+
     /// Dynamic resources with the given bind flags will be allocated
     /// in cached system memory. Enabled automatically when recording
     /// an api trace.

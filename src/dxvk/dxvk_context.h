@@ -1056,6 +1056,68 @@ namespace dxvk {
             VkFormat                  format);
 
     /**
+     * \brief Copies between block-compressed images of different sizes
+     *
+     * Filters and compresses the source again. Both images
+     * must use a format that \c DxvkMetaResizeObjects supports.
+     * \param [in] dstImage Destination image
+     * \param [in] dstSubresource Destination, one layer
+     * \param [in] srcImage Source image
+     * \param [in] srcSubresource Source, one layer
+     * \param [in] region Region to write
+     */
+    void resizeImage(
+      const Rc<DxvkImage>&            dstImage,
+            VkImageSubresourceLayers  dstSubresource,
+      const Rc<DxvkImage>&            srcImage,
+            VkImageSubresourceLayers  srcSubresource,
+      const DxvkImageResizeRegion&    region);
+
+    /**
+     * \brief Uploads block-compressed data of another size
+     *
+     * \param [in] dstImage Destination image
+     * \param [in] dstSubresource Destination, one layer
+     * \param [in] region Region to write
+     * \param [in] srcBuffer Buffer with the original blocks
+     * \param [in] srcOffset Offset of the first block
+     * \param [in] rowAlignment Row alignment, in bytes
+     * \param [in] sliceAlignment Slice alignment, in bytes
+     * \param [in] srcExtent Size of the original data
+     */
+    void resizeBufferToImage(
+      const Rc<DxvkImage>&            dstImage,
+            VkImageSubresourceLayers  dstSubresource,
+      const DxvkImageResizeRegion&    region,
+      const Rc<DxvkBuffer>&           srcBuffer,
+            VkDeviceSize              srcOffset,
+            VkDeviceSize              rowAlignment,
+            VkDeviceSize              sliceAlignment,
+            VkExtent3D                srcExtent);
+
+    /**
+     * \brief Reads block-compressed data back in another size
+     *
+     * \param [in] dstBuffer Destination buffer
+     * \param [in] dstOffset Offset of the first block
+     * \param [in] rowAlignment Row alignment, in bytes
+     * \param [in] sliceAlignment Slice alignment, in bytes
+     * \param [in] dstExtent Size of the data to write
+     * \param [in] srcImage Source image
+     * \param [in] srcSubresource Source, one layer
+     * \param [in] region Region to write, at offset zero
+     */
+    void resizeImageToBuffer(
+      const Rc<DxvkBuffer>&           dstBuffer,
+            VkDeviceSize              dstOffset,
+            VkDeviceSize              rowAlignment,
+            VkDeviceSize              sliceAlignment,
+            VkExtent3D                dstExtent,
+      const Rc<DxvkImage>&            srcImage,
+            VkImageSubresourceLayers  srcSubresource,
+      const DxvkImageResizeRegion&    region);
+
+    /**
      * \brief Sets viewports
      * 
      * \param [in] viewportCount Number of viewports
@@ -1344,6 +1406,8 @@ namespace dxvk {
     Rc<DxvkBuffer>          m_zeroBuffer;
 
     Rc<DxvkBuffer>          m_scratchBuffer;
+    Rc<DxvkBuffer>          m_resizeBuffer;
+    std::array<Rc<DxvkImage>, 8> m_resizeImages;
     VkDeviceSize            m_scratchOffset = 0u;
 
     DxvkContextFlags        m_flags;
@@ -1556,6 +1620,18 @@ namespace dxvk {
     void generateMipmapsFb(
       const Rc<DxvkImageView>&        imageView,
             VkFilter                  filter);
+
+    void resizeImageCs(
+      const Rc<DxvkImage>&            dstImage,
+            VkImageSubresourceLayers  dstSubresource,
+      const Rc<DxvkImage>&            srcImage,
+            VkImageSubresourceLayers  srcSubresource,
+            VkFormat                  srcFormat,
+      const DxvkImageResizeRegion&    region);
+
+    const Rc<DxvkImage>& getResizeImage(
+            VkFormat                  format,
+            VkExtent3D                extent);
 
     void generateMipmapsCs(
       const Rc<DxvkImageView>&        imageView);

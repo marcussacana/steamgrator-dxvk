@@ -848,13 +848,18 @@ namespace dxvk {
 
     AddCost(GpuCostEstimate::Transfer);
 
-    const VkImageSubresource dstSubresource =
+    VkImageSubresource dstSubresource =
       dstTextureInfo->GetSubresourceFromIndex(
         dstVulkanFormatInfo->aspectMask, DstSubresource);
 
-    const VkImageSubresource srcSubresource =
+    VkImageSubresource srcSubresource =
       srcTextureInfo->GetSubresourceFromIndex(
         srcVulkanFormatInfo->aspectMask, SrcSubresource);
+
+    if (!dstTextureInfo->GetImageMipLevel(dstSubresource.mipLevel)
+     || !srcTextureInfo->GetImageMipLevel(srcSubresource.mipLevel)
+     || dstTextureInfo->IsResized() || srcTextureInfo->IsResized())
+      return;
 
     const VkImageSubresourceLayers dstSubresourceLayers = {
       dstSubresource.aspectMask,
@@ -4265,7 +4270,35 @@ namespace dxvk {
     if (!SrcExtent.width || !SrcExtent.height || !SrcExtent.depth)
       return;
 
+    // Levels that d3d11.maxTextureSize left out
+    VkImageSubresourceLayers dstImageLayers = *pDstLayers;
+    VkImageSubresourceLayers srcImageLayers = *pSrcLayers;
+
+    if (!pDstTexture->GetImageMipLevel(dstImageLayers.mipLevel))
+      return;
+
+    if (!pSrcTexture->GetImageMipLevel(srcImageLayers.mipLevel) || pSrcTexture->IsLevelMissing(srcImageLayers)) {
+      if (pDstTexture->SetLevelMissing(dstImageLayers, true))
+        return;
+
+      static std::atomic<uint32_t> s_count = { 0u };
+
+      if (s_count++ < 5u) {
+        Logger::warn(str::format("D3D11: texture limit: copy from a level that was left out, ",
+          srcMipExtent.width, "x", srcMipExtent.height, " to a texture with bind flags 0x", std::hex, pDstTexture->Desc()->BindFlags));
+      }
+      return;
+    }
+
+    pDstTexture->SetLevelMissing(dstImageLayers, false);
+
     AddCost(GpuCostEstimate::Transfer);
+
+    if (unlikely(pDstTexture->IsResized() || pSrcTexture->IsResized())) {
+      CopyResizedImage(pDstTexture, pDstLayers, dstImageLayers, DstOffset,
+        pSrcTexture, pSrcLayers, srcImageLayers, SrcOffset, SrcExtent);
+      return;
+    }
 
     // While copying between 2D and 3D images is allowed in CopySubresourceRegion,
     // copying more than one slice at a time is not suppoted. Layer counts are 1.
@@ -4288,8 +4321,8 @@ namespace dxvk {
       EmitCs([
         cDstImage  = pDstTexture->GetImage(),
         cSrcImage  = pSrcTexture->GetImage(),
-        cDstLayers = *pDstLayers,
-        cSrcLayers = *pSrcLayers,
+        cDstLayers = dstImageLayers,
+        cSrcLayers = srcImageLayers,
         cDstOffset = DstOffset,
         cSrcOffset = SrcOffset,
         cExtent    = SrcExtent
@@ -4343,7 +4376,7 @@ namespace dxvk {
 
           if (dstIsImage) {
             VkImageSubresourceLayers dstLayer = { dstAspectMask,
-              pDstLayers->mipLevel, pDstLayers->baseArrayLayer + i, 1 };
+              dstImageLayers.mipLevel, pDstLayers->baseArrayLayer + i, 1 };
 
             EmitCs([
               cDstImage   = pDstTexture->GetImage(),
@@ -4363,7 +4396,7 @@ namespace dxvk {
             });
           } else if (srcIsImage) {
             VkImageSubresourceLayers srcLayer = { srcAspectMask,
-              pSrcLayers->mipLevel, pSrcLayers->baseArrayLayer + i, 1 };
+              srcImageLayers.mipLevel, pSrcLayers->baseArrayLayer + i, 1 };
 
             EmitCs([
               cSrcImage   = pSrcTexture->GetImage(),
@@ -4435,6 +4468,130 @@ namespace dxvk {
           pSrcLayers->mipLevel, pSrcLayers->baseArrayLayer + i, pSrcTexture->Desc()->MipLevels));
       }
     }
+  }
+
+
+  template<typename ContextType>
+  void D3D11CommonContext<ContextType>::CopyResizedImage(
+          D3D11CommonTexture*               pDstTexture,
+    const VkImageSubresourceLayers*         pDstLayers,
+          VkImageSubresourceLayers          DstImageLayers,
+          VkOffset3D                        DstOffset,
+          D3D11CommonTexture*               pSrcTexture,
+    const VkImageSubresourceLayers*         pSrcLayers,
+          VkImageSubresourceLayers          SrcImageLayers,
+          VkOffset3D                        SrcOffset,
+          VkExtent3D                        Extent) {
+    VkFormat format = pDstTexture->GetPackedFormat();
+    uint32_t mode = DxvkMetaResizeObjects::getMode(format);
+
+    if (!mode || mode != DxvkMetaResizeObjects::getMode(pSrcTexture->GetPackedFormat())) {
+      static std::atomic<bool> s_shown = { false };
+
+      if (!s_shown.exchange(true))
+        Logger::warn(str::format("D3D11: texture limit: can not copy a resized texture from ", pSrcTexture->GetPackedFormat(), " to ", format));
+      return;
+    }
+
+    uint32_t layerCount = DstImageLayers.layerCount;
+    DstImageLayers.layerCount = 1u;
+    SrcImageLayers.layerCount = 1u;
+
+    bool isWholeLevel = pDstTexture->HasImage() && pSrcTexture->HasImage()
+      && Extent == pDstTexture->MipLevelExtent(pDstLayers->mipLevel)
+      && Extent == pSrcTexture->MipLevelExtent(pSrcLayers->mipLevel)
+      && pDstTexture->GetImage()->mipLevelExtent(DstImageLayers.mipLevel)
+      == pSrcTexture->GetImage()->mipLevelExtent(SrcImageLayers.mipLevel);
+
+    for (uint32_t i = 0; i < layerCount; i++) {
+      uint32_t dstSubresource = D3D11CalcSubresource(pDstLayers->mipLevel, pDstLayers->baseArrayLayer + i, pDstTexture->Desc()->MipLevels);
+      uint32_t srcSubresource = D3D11CalcSubresource(pSrcLayers->mipLevel, pSrcLayers->baseArrayLayer + i, pSrcTexture->Desc()->MipLevels);
+
+      if (isWholeLevel) {
+        EmitCs([
+          cDstImage  = pDstTexture->GetImage(),
+          cDstLayers = DstImageLayers,
+          cSrcImage  = pSrcTexture->GetImage(),
+          cSrcLayers = SrcImageLayers
+        ] (DxvkContext* ctx) {
+          if (cDstImage != cSrcImage || cDstLayers != cSrcLayers) {
+            ctx->copyImage(cDstImage, cDstLayers, VkOffset3D(),
+              cSrcImage, cSrcLayers, VkOffset3D(), cDstImage->mipLevelExtent(cDstLayers.mipLevel));
+          }
+        });
+      } else if (!pSrcTexture->HasImage()) {
+        VkImageAspectFlags aspect = VK_IMAGE_ASPECT_COLOR_BIT;
+
+        ResizeBufferToImage(pDstTexture, pDstLayers->mipLevel, DstImageLayers, DstOffset, Extent,
+          pSrcTexture->GetMappedBuffer(srcSubresource),
+          pSrcTexture->ComputeMappedOffset(srcSubresource, 0, SrcOffset),
+          pSrcTexture->GetSubresourceLayout(aspect, srcSubresource).RowPitch,
+          pSrcTexture->GetSubresourceLayout(aspect, srcSubresource).DepthPitch);
+      } else if (!pDstTexture->HasImage()) {
+        EmitCs([
+          cExtent    = Extent,
+          cDstBuffer = pDstTexture->GetMappedBuffer(dstSubresource),
+          cDstOffset = pDstTexture->ComputeMappedOffset(dstSubresource, 0, DstOffset),
+          cDstLayout = pDstTexture->GetSubresourceLayout(VK_IMAGE_ASPECT_COLOR_BIT, dstSubresource),
+          cSrcImage  = pSrcTexture->GetImage(),
+          cSrcLayers = SrcImageLayers,
+          cRegion    = D3D11CommonTexture::GetResizeRegion(nullptr, 0u, VkOffset3D(),
+            pSrcTexture, pSrcLayers->mipLevel, SrcOffset, Extent)
+        ] (DxvkContext* ctx) {
+          ctx->resizeImageToBuffer(cDstBuffer, cDstOffset, cDstLayout.RowPitch,
+            cDstLayout.DepthPitch, cExtent, cSrcImage, cSrcLayers, cRegion);
+        });
+      } else {
+        EmitCs([
+          cDstImage  = pDstTexture->GetImage(),
+          cDstLayers = DstImageLayers,
+          cSrcImage  = pSrcTexture->GetImage(),
+          cSrcLayers = SrcImageLayers,
+          cRegion    = D3D11CommonTexture::GetResizeRegion(
+            pDstTexture, pDstLayers->mipLevel, DstOffset,
+            pSrcTexture, pSrcLayers->mipLevel, SrcOffset, Extent)
+        ] (DxvkContext* ctx) {
+          ctx->resizeImage(cDstImage, cDstLayers, cSrcImage, cSrcLayers, cRegion);
+        });
+      }
+
+      if (pDstTexture->HasSequenceNumber())
+        GetTypedContext()->TrackTextureSequenceNumber(pDstTexture, dstSubresource);
+
+      if (pSrcTexture->HasSequenceNumber())
+        GetTypedContext()->TrackTextureSequenceNumber(pSrcTexture, srcSubresource);
+
+      DstImageLayers.baseArrayLayer += 1u;
+      SrcImageLayers.baseArrayLayer += 1u;
+    }
+  }
+
+
+  template<typename ContextType>
+  void D3D11CommonContext<ContextType>::ResizeBufferToImage(
+          D3D11CommonTexture*               pDstTexture,
+          uint32_t                          DstLevel,
+    const VkImageSubresourceLayers&         DstImageLayers,
+          VkOffset3D                        DstOffset,
+          VkExtent3D                        Extent,
+          Rc<DxvkBuffer>                    SrcBuffer,
+          VkDeviceSize                      SrcOffset,
+          VkDeviceSize                      SrcRowPitch,
+          VkDeviceSize                      SrcDepthPitch) {
+    EmitCs([
+      cExtent     = Extent,
+      cDstImage   = pDstTexture->GetImage(),
+      cDstLayers  = DstImageLayers,
+      cSrcBuffer  = std::move(SrcBuffer),
+      cSrcOffset  = SrcOffset,
+      cRowPitch   = SrcRowPitch,
+      cDepthPitch = SrcDepthPitch,
+      cRegion     = D3D11CommonTexture::GetResizeRegion(pDstTexture, DstLevel, DstOffset,
+        nullptr, 0u, VkOffset3D(), Extent)
+    ] (DxvkContext* ctx) {
+      ctx->resizeBufferToImage(cDstImage, cDstLayers, cRegion,
+        cSrcBuffer, cSrcOffset, cRowPitch, cDepthPitch, cExtent);
+    });
   }
 
 
@@ -5624,6 +5781,9 @@ namespace dxvk {
     auto subresource = pDstTexture->GetSubresourceFromIndex(
         formatInfo->aspectMask, DstSubresource);
 
+    if (uint32_t imageLevel = subresource.mipLevel; !pDstTexture->GetImageMipLevel(imageLevel))
+      return;
+
     VkExtent3D mipExtent = pDstTexture->MipLevelExtent(subresource.mipLevel);
 
     VkOffset3D offset = { 0, 0, 0 };
@@ -5675,9 +5835,24 @@ namespace dxvk {
       pDstSubresource->arrayLayer, pDstTexture->Desc()->MipLevels);
 
     if (dstIsImage) {
+      VkImageSubresource imageSubresource = *pDstSubresource;
+
+      if (!pDstTexture->GetImageMipLevel(imageSubresource.mipLevel))
+        return;
+
+      pDstTexture->SetLevelMissing(vk::makeSubresourceLayers(imageSubresource), false);
+
+      if (unlikely(pDstTexture->IsResized())) {
+        Rc<DxvkBuffer> stagingBuffer = StagingBuffer.buffer();
+
+        ResizeBufferToImage(pDstTexture, pDstSubresource->mipLevel, vk::makeSubresourceLayers(imageSubresource),
+          DstOffset, DstExtent, std::move(stagingBuffer), StagingBuffer.offset(), 0u, 0u);
+        return;
+      }
+
       EmitCs([
         cDstImage         = pDstTexture->GetImage(),
-        cDstLayers        = vk::makeSubresourceLayers(*pDstSubresource),
+        cDstLayers        = vk::makeSubresourceLayers(imageSubresource),
         cDstOffset        = DstOffset,
         cDstExtent        = DstExtent,
         cStagingSlice     = std::move(StagingBuffer),

@@ -20,6 +20,10 @@ namespace dxvk {
     /// when using the state cache
     int32_t numCompilerThreads = 0;
 
+    /// Shaders waiting for a compiler thread before new ones are
+    /// left to be compiled when the app first uses them. 0: no limit.
+    int32_t maxQueuedShaders = 2048;
+
     /// Enable graphics pipeline library
     Tristate enableGraphicsPipelineLibrary = Tristate::Auto;
 

@@ -533,7 +533,7 @@ namespace dxvk {
       shader = new DxvkIrShader(createInfo, converter);
 
       if (m_shaderCache)
-        m_shaderCache->addShader(shader);
+        shader->setCache(m_shaderCache);
     }
 
     return shader;
@@ -582,6 +582,12 @@ namespace dxvk {
   void DxvkDevice::requestCompileShader(
     const Rc<DxvkShader>&           shader) {
     m_objects.pipelineManager().requestCompileShader(shader);
+  }
+
+
+  void DxvkDevice::runTask(
+          std::function<void ()>  task) {
+    m_objects.pipelineManager().runTask(std::move(task));
   }
 
 

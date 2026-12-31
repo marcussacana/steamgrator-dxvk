@@ -16,6 +16,8 @@
 
 namespace dxvk {
 
+  class DxvkShaderCache;
+
   /**
    * \brief IR shader properties
    *
@@ -136,6 +138,13 @@ namespace dxvk {
     DxvkShaderMetadata getShaderMetadata();
 
     /**
+     * \brief Sets the cache that gets this shader once it is converted
+     *
+     * Must be called before the shader is visible to other threads.
+     */
+    void setCache(Rc<DxvkShaderCache> cache);
+
+    /**
      * \brief Compiles shader to internal IR
      */
     void compile();
@@ -189,7 +198,10 @@ namespace dxvk {
     std::vector<uint8_t>          m_ir;
     std::atomic<bool>             m_convertedIr = { false };
 
-    DxvkShaderMetadata            m_metadata = { };
+    /// Only once converted, most shaders of some games never are
+    std::unique_ptr<DxvkShaderMetadata> m_metadata;
+
+    Rc<DxvkShaderCache>           m_cache;
 
     void convertIr(const char* reason);
 

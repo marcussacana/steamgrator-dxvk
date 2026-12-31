@@ -2,6 +2,7 @@
 
 #include "d3d11_cmdlist.h"
 #include "d3d11_context.h"
+#include "d3d11_map_shadow.h"
 
 #include <vector>
 
@@ -95,6 +96,15 @@ namespace dxvk {
     uint64_t m_chunkId = 0ull;
 
     D3DDestructionNotifier m_destructionNotifier;
+
+    D3D11MapShadow m_mapShadow;  // Switch 2: cached shadows of mapped memory
+
+    HRESULT MapUnshadowed(
+            ID3D11Resource*               pResource,
+            UINT                          Subresource,
+            D3D11_MAP                     MapType,
+            UINT                          MapFlags,
+            D3D11_MAPPED_SUBRESOURCE*     pMappedResource);
 
     HRESULT MapBuffer(
             ID3D11Resource*               pResource,

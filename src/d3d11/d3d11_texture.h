@@ -9,6 +9,7 @@
 
 #include "d3d11_device_child.h"
 #include "d3d11_interfaces.h"
+#include "d3d11_local_share.h"
 #include "d3d11_on_12.h"
 #include "d3d11_resource.h"
 
@@ -149,6 +150,102 @@ namespace dxvk {
     }
 
     /**
+     * \brief Finds the image's mip level for a level of the D3D11 texture
+     *
+     * They differ if d3d11.maxTextureSize left out the largest levels.
+     * \param [in,out] Level D3D11 mip level, then the level of the image
+     * \returns \c false if the image does not have the level
+     */
+    bool GetImageMipLevel(uint32_t& Level) const {
+      if (Level < m_droppedMips || Level - m_droppedMips >= m_imageMips)
+        return false;
+
+      Level -= m_droppedMips;
+      return true;
+    }
+
+    /**
+     * \brief Number of levels that the image does not have
+     */
+    uint32_t GetDroppedMips() const {
+      return m_droppedMips;
+    }
+
+    /**
+     * \brief Finds the closest level of the image
+     *
+     * \param [in] Level D3D11 mip level, may be one past the last one
+     * \returns Level of the image, may be one past the last one
+     */
+    uint32_t ClampImageMipLevel(uint32_t Level) const {
+      return std::min(Level - std::min(Level, m_droppedMips), m_imageMips);
+    }
+
+    /**
+     * \brief Checks whether the image has other sizes than the D3D11 levels
+     *
+     * Happens with d3d11.textureScale. Copies must use \c GetResizeRegion then.
+     */
+    bool IsResized() const {
+      return m_resized;
+    }
+
+    /**
+     * \brief Computes the region of a resizing copy
+     *
+     * Offsets and extents are those that the app knows about.
+     * \param [in] pDst Destination texture, \c nullptr for an image of the extent
+     * \param [in] DstLevel D3D11 mip level
+     * \param [in] DstOffset Offset into that level
+     * \param [in] pSrc Source texture, \c nullptr for an image of the extent
+     * \param [in] SrcLevel D3D11 mip level
+     * \param [in] SrcOffset Offset into that level
+     * \param [in] Extent Region size
+     */
+    static DxvkImageResizeRegion GetResizeRegion(
+      const D3D11CommonTexture*   pDst,
+            uint32_t              DstLevel,
+            VkOffset3D            DstOffset,
+      const D3D11CommonTexture*   pSrc,
+            uint32_t              SrcLevel,
+            VkOffset3D            SrcOffset,
+            VkExtent3D            Extent);
+
+    /**
+     * \brief Checks whether a level of the image has no contents
+     *
+     * Happens if they came from a level that another texture left out.
+     * \param [in] Layers Image subresources
+     */
+    bool IsLevelMissing(const VkImageSubresourceLayers& Layers) const {
+      return Layers.mipLevel < m_firstLevel.load(std::memory_order_relaxed) && IsLevelMissingSlow(Layers);
+    }
+
+    /**
+     * \brief Marks levels of the image as missing or written
+     *
+     * \param [in] Layers Image subresources
+     * \param [in] Missing Whether the contents are missing
+     * \returns \c false if this texture can not go without them
+     */
+    bool SetLevelMissing(const VkImageSubresourceLayers& Layers, bool Missing) {
+      if (m_missingLevels.empty())
+        return false;
+
+      if (Missing || m_firstLevel.load(std::memory_order_relaxed))
+        SetLevelMissingSlow(Layers, Missing);
+      return true;
+    }
+
+    /**
+     * \brief First level of the image that views should use
+     * \returns Pointer to the level, \c nullptr if it is always the first one
+     */
+    const std::atomic<uint32_t>* GetFirstLevel() const {
+      return m_missingLevels.empty() ? nullptr : &m_firstLevel;
+    }
+
+    /**
      * \brief Special DXGI usage flags
      *
      * Flags that are set in addition to the bind
@@ -246,6 +343,9 @@ namespace dxvk {
      * \brief The DXVK image
      * \returns The DXVK image
      */
+    // Null if the texture doesn't have to be shared through system memory
+    Rc<D3D11LocalShare> GetLocalShare();
+
     Rc<DxvkImage> GetImage() const {
       return m_image;
     }
@@ -581,8 +681,28 @@ namespace dxvk {
     D3D11_COMMON_TEXTURE_MAP_MODE m_mapMode;
     DXGI_USAGE                    m_dxgiUsage;
     VkFormat                      m_packedFormat;
-    
+    uint32_t                      m_droppedMips = 0u;
+    uint32_t                      m_imageMips = 0u;
+    bool                          m_resized = false;
+    uint64_t                      m_droppedSize = 0u;
+
+    mutable dxvk::mutex           m_missingMutex;
+    std::vector<uint32_t>         m_missingLevels;
+    std::atomic<uint32_t>         m_firstLevel = { 0u };
+
+    void DropMips(
+            DxvkImageCreateInfo*  pImageInfo);
+
+    bool IsLevelMissingSlow(
+      const VkImageSubresourceLayers& Layers) const;
+
+    void SetLevelMissingSlow(
+      const VkImageSubresourceLayers& Layers,
+            bool                      Missing);
+
     Rc<DxvkImage>                 m_image;
+    Rc<D3D11LocalShare>           m_localShare;
+    dxvk::mutex                   m_localShareMutex;
     small_vector<MappedBuffer, 6> m_buffers;
     small_vector<MappedInfo, 6>   m_mapInfo;
 

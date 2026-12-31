@@ -5,6 +5,7 @@
 #include <unordered_map>
 
 #include "./hud/dxvk_hud.h"
+#include "./dxvk_toast.h"
 
 #include "../util/thread.h"
 
@@ -223,6 +224,10 @@ namespace dxvk {
     Rc<DxvkImageView>   m_cursorView;
     VkRect2D            m_cursorRect = { };
 
+    Rc<DxvkImage>       m_toastImage;
+    Rc<DxvkImageView>   m_toastView;
+    toast::Frame        m_toastFrame;
+
     Rc<DxvkSampler>     m_samplerGamma;
     Rc<DxvkSampler>     m_samplerCursorLinear;
     Rc<DxvkSampler>     m_samplerCursorNearest;
@@ -259,6 +264,12 @@ namespace dxvk {
 
     void renderCursor(
       const Rc<DxvkCommandList>&        ctx,
+      const Rc<DxvkImageView>&          dstView,
+      const Rc<DxvkImageView>&          cursorView,
+            VkRect2D                    cursorRect);
+
+    void updateToast(
+      const Rc<DxvkCommandList>&        ctx,
       const Rc<DxvkImageView>&          dstView);
 
     void uploadGammaImage(
@@ -266,6 +277,13 @@ namespace dxvk {
 
     void uploadCursorImage(
       const Rc<DxvkCommandList>&        ctx);
+
+    void createOverlayTexture(
+            VkExtent2D                  extent,
+            VkFormat                    format,
+      const char*                       name,
+            Rc<DxvkImage>&              image,
+            Rc<DxvkImageView>&          view);
 
     void uploadTexture(
       const Rc<DxvkCommandList>&        ctx,

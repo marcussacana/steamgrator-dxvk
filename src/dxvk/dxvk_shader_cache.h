@@ -6,6 +6,7 @@
 #include <queue>
 #include <type_traits>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "../util/thread.h"
@@ -131,7 +132,11 @@ namespace dxvk {
     dxvk::condition_variable      m_writeCond;
     std::queue<Rc<DxvkIrShader>>  m_writeQueue;
 
+    /// Keys queued for writing in this session, protected by m_writeMutex
+    std::unordered_set<LutKey, DxvkHash, DxvkEq> m_queuedKeys;
+
     dxvk::thread                  m_writer;
+    bool                          m_flushWarned = false;
 
     DxvkShaderCache();
 
@@ -147,13 +152,11 @@ namespace dxvk {
 
     bool parseLut();
 
+    bool rewriteLutLocked();
+
     Rc<DxvkIrShader> loadCachedShaderLocked(const LutKey& key, const LutEntry& entry);
 
-    bool writeShaderLutEntry(DxvkIrShader& shader, const LutEntry& entry);
-
-    bool writeShaderToCache(DxvkIrShader& shader);
-
-    bool readShaderLutEntry(LutKey& key, LutEntry& entry, size_t& offset);
+    bool writeShaderBatch(const std::vector<Rc<DxvkIrShader>>& batch);
 
     void runWriter();
 
@@ -162,6 +165,12 @@ namespace dxvk {
     static bool writeShaderXfbInfo(util::File& stream, const dxbc_spv::ir::IoXfbInfo& xfb);
 
     static bool writeShaderCreateInfo(util::File& stream, const DxvkIrShaderCreateInfo& createInfo);
+
+    static bool writeShaderLutKey(util::File& stream, const std::string& name, const DxvkIrShaderCreateInfo& createInfo);
+
+    static bool writeShaderLutEntry(util::File& stream, DxvkIrShader& shader, const LutEntry& entry);
+
+    static bool readShaderLutEntry(util::File& stream, LutKey& key, LutEntry& entry, size_t& offset);
 
     static bool writeShaderLayout(util::File& stream, const DxvkPipelineLayoutBuilder& layout);
 

@@ -173,7 +173,7 @@ namespace dxvk {
 
         for (uint32_t mip = 0; mip < image->info().mipLevels; mip++) {
           dataSize += image->info().numLayers * align(util::computeImageDataSize(
-            packedFormat, image->mipLevelExtent(mip), formatInfo->aspectMask), CACHE_LINE_SIZE);
+            packedFormat, pTexture->MipLevelExtent(pTexture->GetDroppedMips() + mip), formatInfo->aspectMask), CACHE_LINE_SIZE);
         }
 
         stagingSlice = m_stagingBuffer.alloc(dataSize);
@@ -187,10 +187,11 @@ namespace dxvk {
         for (uint32_t layer = 0; layer < desc->ArraySize; layer++) {
           uint32_t index = D3D11CalcSubresource(mip, layer, desc->MipLevels);
           VkExtent3D mipLevelExtent = pTexture->MipLevelExtent(mip);
+          uint32_t imageMip = mip;
 
-          if (pTexture->HasImage()) {
+          if (pTexture->HasImage() && pTexture->GetImageMipLevel(imageMip)) {
             VkDeviceSize mipSizePerLayer = util::computeImageDataSize(
-              packedFormat, image->mipLevelExtent(mip), formatInfo->aspectMask);
+              packedFormat, mipLevelExtent, formatInfo->aspectMask);
 
             m_transferCommands += 1;
 
@@ -210,7 +211,33 @@ namespace dxvk {
       }
 
       // Upload all subresources of the image in one go
-      if (pTexture->HasImage()) {
+      if (pTexture->HasImage() && pTexture->IsResized()) {
+        VkDeviceSize offset = stagingSlice.offset();
+
+        for (uint32_t mip = 0; mip < image->info().mipLevels; mip++) {
+          uint32_t level = mip + pTexture->GetDroppedMips();
+          VkExtent3D extent = pTexture->MipLevelExtent(level);
+          VkDeviceSize size = align(util::computeImageDataSize(packedFormat, extent, formatInfo->aspectMask), CACHE_LINE_SIZE);
+
+          EmitCs([
+            cImage  = image,
+            cBuffer = stagingSlice.buffer(),
+            cOffset = offset,
+            cSize   = size,
+            cMip    = mip,
+            cExtent = extent,
+            cRegion = D3D11CommonTexture::GetResizeRegion(pTexture, level, VkOffset3D(),
+              nullptr, 0u, VkOffset3D(), extent)
+          ] (DxvkContext* ctx) {
+            for (uint32_t i = 0; i < cImage->info().numLayers; i++) {
+              VkImageSubresourceLayers layers = { VK_IMAGE_ASPECT_COLOR_BIT, cMip, i, 1u };
+              ctx->resizeBufferToImage(cImage, layers, cRegion, cBuffer, cOffset + i * cSize, 0u, 0u, cExtent);
+            }
+          });
+
+          offset += size * image->info().numLayers;
+        }
+      } else if (pTexture->HasImage()) {
         EmitCs([
           cImage        = std::move(image),
           cStagingSlice = std::move(stagingSlice),

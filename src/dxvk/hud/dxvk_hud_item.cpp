@@ -821,6 +821,19 @@ namespace dxvk::hud {
   void HudMemoryStatsItem::update(dxvk::high_resolution_clock::time_point time) {
     for (uint32_t i = 0; i < m_memory.memoryHeapCount; i++)
       m_heaps[i] = m_device->getMemoryStats(i);
+
+    // Steamgrator: also to the log, which is still there after a crash
+    if (time - m_lastLog >= std::chrono::seconds(10)) {
+      uint64_t us = std::chrono::duration_cast<std::chrono::microseconds>(time - m_lastLog).count();
+      uint64_t idle = m_device->getStatCounters().getCtr(DxvkStatCounter::GpuIdleTicks);
+      Logger::info(str::format("hudgpu: ", 100u - std::min<uint64_t>(100u, 100u * (idle - m_lastLogIdle) / us), "% of the time with work queued"));
+      m_lastLogIdle = idle;
+      m_lastLog = time;
+      for (uint32_t i = 0; i < m_memory.memoryHeapCount; i++) {
+        Logger::info(str::format("hudmem: heap ", i, ": ", m_heaps[i].memoryAllocated >> 20, " MB allocated, ",
+          m_heaps[i].memoryUsed >> 20, " MB used, budget ", m_heaps[i].memoryBudget >> 20, " MB"));
+      }
+    }
   }
 
 

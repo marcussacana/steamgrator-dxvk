@@ -3,7 +3,8 @@
 
 #include "../util/thread.h"
 
-#if defined(_WIN32) && !defined(_WIN64)
+// Steamgrator: off on Horizon, see dxvk/cross-i386.txt
+#if defined(_WIN32) && !defined(_WIN64) && !defined(DXVK_HORIZON_NO_D3D9_UNMAPPING)
   #define D3D9_ALLOW_UNMAPPING
 #endif
 

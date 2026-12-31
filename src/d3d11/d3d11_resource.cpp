@@ -232,6 +232,11 @@ namespace dxvk {
       return S_OK;
     }
 
+    if (auto localShare = texture->GetLocalShare(); localShare != nullptr) {
+      *pSharedHandle = localShare->GetHandle();
+      return S_OK;
+    }
+
     D3DKMT_HANDLE global = texture->GetImage()->storage()->kmtGlobal();
     if (global) {
       *pSharedHandle = reinterpret_cast<HANDLE>(global);

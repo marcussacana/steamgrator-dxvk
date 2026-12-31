@@ -4860,6 +4860,228 @@ namespace dxvk {
   }
 
 
+  const Rc<DxvkImage>& DxvkContext::getResizeImage(
+          VkFormat                  format,
+          VkExtent3D                extent) {
+    // One image that all levels go through. Short-lived images
+    // would leave holes between the textures that stay.
+    auto formats = DxvkMetaResizeObjects::getFormats(format);
+    auto& image = m_resizeImages.at(DxvkMetaResizeObjects::getMode(format));
+
+    if (image && image->info().extent.width >= extent.width && image->info().extent.height >= extent.height)
+      return image;
+
+    DxvkImageCreateInfo info = { };
+    info.type = VK_IMAGE_TYPE_2D;
+    info.format = formats.first;
+    info.flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
+    info.sampleCount = VK_SAMPLE_COUNT_1_BIT;
+    info.extent = { 1024u, 1024u, 1u };
+    info.numLayers = 1u;
+    info.mipLevels = 1u;
+    info.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+    info.stages = VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+    info.access = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT;
+    info.tiling = VK_IMAGE_TILING_OPTIMAL;
+    info.layout = VK_IMAGE_LAYOUT_GENERAL;
+    info.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    info.viewFormatCount = 2u;
+    info.viewFormats = &formats.first;
+    info.debugName = "Resize image";
+
+    if (image) {
+      info.extent.width = std::max(info.extent.width, image->info().extent.width);
+      info.extent.height = std::max(info.extent.height, image->info().extent.height);
+    }
+
+    while (info.extent.width < extent.width)
+      info.extent.width *= 2u;
+
+    while (info.extent.height < extent.height)
+      info.extent.height *= 2u;
+
+    image = m_device->createImage(info, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    return image;
+  }
+
+
+  void DxvkContext::resizeBufferToImage(
+    const Rc<DxvkImage>&            dstImage,
+          VkImageSubresourceLayers  dstSubresource,
+    const DxvkImageResizeRegion&    region,
+    const Rc<DxvkBuffer>&           srcBuffer,
+          VkDeviceSize              srcOffset,
+          VkDeviceSize              rowAlignment,
+          VkDeviceSize              sliceAlignment,
+          VkExtent3D                srcExtent) {
+    if (!DxvkMetaResizeObjects::getMode(dstImage->info().format))
+      return;
+
+    this->spillRenderPass(true);
+
+    VkExtent3D copyExtent = { align(srcExtent.width, 4u), align(srcExtent.height, 4u), 1u };
+    VkImageSubresourceLayers layers = { VK_IMAGE_ASPECT_COLOR_BIT, 0u, 0u, 1u };
+
+    Rc<DxvkImage> image = getResizeImage(dstImage->info().format, copyExtent);
+    VkImageLayout layout = image->pickLayout(VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+
+    VkDeviceSize blockSize = image->formatInfo()->elementSize;
+    VkDeviceSize rowSize = blockSize * (copyExtent.width / 4u);
+
+    if (rowAlignment)
+      rowSize = align(rowSize, rowAlignment);
+
+    VkDeviceSize dataSize = rowSize * (copyExtent.height / 4u - 1u) + blockSize * (copyExtent.width / 4u);
+
+    small_vector<DxvkResourceAccess, 2u> accessBatch;
+    accessBatch.emplace_back(*srcBuffer, srcOffset, dataSize,
+      VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
+    accessBatch.emplace_back(*image, vk::makeSubresourceRange(layers), layout,
+      VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, true);
+    syncResources(DxvkCmdBuffer::ExecBuffer, accessBatch.size(), accessBatch.data());
+
+    copyImageBufferData<true>(DxvkCmdBuffer::ExecBuffer,
+      image, layers, VkOffset3D(), copyExtent, layout,
+      srcBuffer->getSliceInfo(srcOffset, dataSize), rowAlignment, sliceAlignment);
+
+    auto formats = DxvkMetaResizeObjects::getFormats(dstImage->info().format);
+    bool isSrgb = dstImage->formatInfo()->flags.test(DxvkFormatFlag::ColorSpaceSrgb);
+
+    resizeImageCs(dstImage, dstSubresource, image, layers, isSrgb ? formats.second : formats.first, region);
+  }
+
+
+  void DxvkContext::resizeImageToBuffer(
+    const Rc<DxvkBuffer>&           dstBuffer,
+          VkDeviceSize              dstOffset,
+          VkDeviceSize              rowAlignment,
+          VkDeviceSize              sliceAlignment,
+          VkExtent3D                dstExtent,
+    const Rc<DxvkImage>&            srcImage,
+          VkImageSubresourceLayers  srcSubresource,
+    const DxvkImageResizeRegion&    region) {
+    if (!DxvkMetaResizeObjects::getMode(srcImage->info().format))
+      return;
+
+    VkExtent3D copyExtent = { align(dstExtent.width, 4u), align(dstExtent.height, 4u), 1u };
+    VkImageSubresourceLayers layers = { VK_IMAGE_ASPECT_COLOR_BIT, 0u, 0u, 1u };
+
+    Rc<DxvkImage> image = getResizeImage(srcImage->info().format, copyExtent);
+
+    DxvkImageResizeRegion blocks = region;
+    blocks.dstExtent = copyExtent;
+
+    resizeImageCs(image, layers, srcImage, srcSubresource, srcImage->info().format, blocks);
+
+    this->copyImageToBuffer(dstBuffer, dstOffset, rowAlignment, sliceAlignment,
+      image->info().format, image, layers, VkOffset3D(), copyExtent);
+  }
+
+
+  void DxvkContext::resizeImage(
+    const Rc<DxvkImage>&            dstImage,
+          VkImageSubresourceLayers  dstSubresource,
+    const Rc<DxvkImage>&            srcImage,
+          VkImageSubresourceLayers  srcSubresource,
+    const DxvkImageResizeRegion&    region) {
+    resizeImageCs(dstImage, dstSubresource, srcImage, srcSubresource, srcImage->info().format, region);
+  }
+
+
+  void DxvkContext::resizeImageCs(
+    const Rc<DxvkImage>&            dstImage,
+          VkImageSubresourceLayers  dstSubresource,
+    const Rc<DxvkImage>&            srcImage,
+          VkImageSubresourceLayers  srcSubresource,
+          VkFormat                  srcFormat,
+    const DxvkImageResizeRegion&    region) {
+    uint32_t mode = DxvkMetaResizeObjects::getMode(dstImage->info().format);
+
+    if (!mode || !region.dstExtent.width || !region.dstExtent.height)
+      return;
+
+    this->spillRenderPass(true);
+    this->invalidateState();
+
+    VkDeviceSize dataSize = util::computeImageDataSize(dstImage->info().format, region.dstExtent);
+
+    if (!m_resizeBuffer || m_resizeBuffer->info().size < dataSize) {
+      DxvkBufferCreateInfo info = { };
+      info.size = align<VkDeviceSize>(dataSize, 1u << 20u);
+      info.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+      info.stages = VK_PIPELINE_STAGE_2_TRANSFER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+      info.access = VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT;
+      info.debugName = "Resize buffer";
+
+      m_resizeBuffer = m_device->createBuffer(info, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    }
+
+    Rc<DxvkSampler> sampler = createBlitSampler(VK_FILTER_LINEAR);
+    VkImageLayout srcLayout = srcImage->pickLayout(VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+
+    small_vector<DxvkResourceAccess, 2u> accessBatch;
+    accessBatch.emplace_back(*m_resizeBuffer, 0u, dataSize,
+      VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT);
+    accessBatch.emplace_back(*srcImage, vk::makeSubresourceRange(srcSubresource),
+      srcLayout, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT, false);
+
+    VkImageLayout oldLayout = dstImage->pickLayout(VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+
+    if (region.keepOutside) {
+      accessBatch.emplace_back(*dstImage, vk::makeSubresourceRange(dstSubresource),
+        oldLayout, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT, false);
+    }
+
+    syncResources(DxvkCmdBuffer::ExecBuffer, accessBatch.size(), accessBatch.data());
+
+    auto getDescriptor = [] (const Rc<DxvkImage>& image, VkFormat format, const VkImageSubresourceLayers& subresource, VkImageLayout layout) {
+      DxvkImageViewKey viewInfo;
+      viewInfo.viewType = VK_IMAGE_VIEW_TYPE_2D;
+      viewInfo.usage = VK_IMAGE_USAGE_SAMPLED_BIT;
+      viewInfo.format = format;
+      viewInfo.aspects = VK_IMAGE_ASPECT_COLOR_BIT;
+      viewInfo.layout = layout;
+      viewInfo.mipIndex = subresource.mipLevel;
+      viewInfo.mipCount = 1u;
+      viewInfo.layerIndex = subresource.baseArrayLayer;
+      viewInfo.layerCount = 1u;
+
+      DxvkDescriptorWrite descriptor = { };
+      descriptor.descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+      descriptor.descriptor = image->createView(viewInfo)->getDescriptor();
+      return descriptor;
+    };
+
+    std::array<DxvkDescriptorWrite, 2> descriptors = { };
+    descriptors[0] = getDescriptor(srcImage, srcFormat, srcSubresource, srcLayout);
+    descriptors[1] = region.keepOutside ? getDescriptor(dstImage, dstImage->info().format, dstSubresource, oldLayout) : descriptors[0];
+
+    DxvkMetaResizePushConstants pushData = { };
+    pushData.blockVa = m_resizeBuffer->getSliceInfo(0u, dataSize).gpuAddress;
+    pushData.scale = region.scale;
+    pushData.bias = region.bias;
+    pushData.lo = region.lo;
+    pushData.hi = region.hi;
+    pushData.dstOffset = { region.dstOffset.x, region.dstOffset.y };
+    pushData.dstExtent = { region.dstExtent.width, region.dstExtent.height };
+    pushData.samplerIndex = sampler->getDescriptor().samplerIndex;
+    pushData.isSrgb = lookupFormatInfo(srcFormat)->flags.test(DxvkFormatFlag::ColorSpaceSrgb);
+    pushData.isOldSrgb = dstImage->formatInfo()->flags.test(DxvkFormatFlag::ColorSpaceSrgb);
+    pushData.keepOutside = region.keepOutside;
+
+    m_cmd->cmdBindPipeline(DxvkCmdBuffer::ExecBuffer,
+      VK_PIPELINE_BIND_POINT_COMPUTE, m_common->metaResize().getPipeline(mode));
+    m_cmd->bindResources(DxvkCmdBuffer::ExecBuffer,
+      m_common->metaResize().getLayout(), descriptors.size(), descriptors.data(), sizeof(pushData), &pushData);
+    m_cmd->cmdDispatch(DxvkCmdBuffer::ExecBuffer,
+      (region.dstExtent.width + 31u) / 32u, (region.dstExtent.height + 31u) / 32u, 1u);
+    m_cmd->track(std::move(sampler));
+
+    this->copyBufferToImageHw(dstImage, dstSubresource,
+      region.dstOffset, region.dstExtent, m_resizeBuffer, 0u, 0u, 0u);
+  }
+
+
   void DxvkContext::resolveImageHw(
     const Rc<DxvkImage>&            dstImage,
     const Rc<DxvkImage>&            srcImage,

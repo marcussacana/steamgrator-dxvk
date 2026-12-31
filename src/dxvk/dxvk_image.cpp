@@ -157,7 +157,20 @@ namespace dxvk {
     m_globalLayout = (m_info.sharing.mode != DxvkSharedHandleMode::Import)
       ? m_info.initialLayout : m_info.layout;
 
-    assignStorage(allocateStorage());
+    // Steamgrator: fail here when out of memory, not on a null pointer later
+    Rc<DxvkResourceAllocation> storage;
+
+    try {
+      storage = allocateStorage();
+
+      if (!storage)
+        throw DxvkError("DxvkImage: Out of memory");
+    } catch (const DxvkError&) {
+      m_allocator->unregisterResource(this);
+      throw;
+    }
+
+    assignStorage(std::move(storage));
   }
 
 
@@ -334,7 +347,8 @@ namespace dxvk {
     allocationInfo.resourceCookie = cookie();
     allocationInfo.properties = m_properties;
     allocationInfo.mode = mode;
-    allocationInfo.handleType = m_info.sharing.type;
+    // Steamgrator: without VK_KHR_external_memory_win32 the texture still has to work, just not shared
+    allocationInfo.handleType = m_shared ? m_info.sharing.type : VK_EXTERNAL_MEMORY_HANDLE_TYPE_FLAG_BITS_MAX_ENUM;
 
     if (m_info.transient)
       allocationInfo.mode.set(DxvkAllocationMode::NoDedicated);

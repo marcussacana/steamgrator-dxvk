@@ -618,6 +618,13 @@ namespace dxvk {
       const Rc<DxvkShader>&         shader);
 
     /**
+     * \brief Runs a short task on a shader compiler thread
+     * \param [in] task Task to run
+     */
+    void runTask(
+            std::function<void ()>  task);
+
+    /**
      * \brief Creates latency tracker for a presenter
      *
      * The specicfic implementation and parameters used

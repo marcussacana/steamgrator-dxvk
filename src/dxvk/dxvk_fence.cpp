@@ -182,7 +182,10 @@ namespace dxvk {
     win32HandleInfo.handleType = m_info.sharedType;
 
     HANDLE sharedHandle = INVALID_HANDLE_VALUE;
-    VkResult vr = m_vkd->vkGetSemaphoreWin32HandleKHR(m_vkd->device(), &win32HandleInfo, &sharedHandle);
+    // Steamgrator: the driver may not have VK_KHR_external_semaphore_win32
+    VkResult vr = m_vkd->vkGetSemaphoreWin32HandleKHR
+      ? m_vkd->vkGetSemaphoreWin32HandleKHR(m_vkd->device(), &win32HandleInfo, &sharedHandle)
+      : VK_ERROR_EXTENSION_NOT_PRESENT;
 
     if (vr != VK_SUCCESS)
       Logger::err(str::format("Failed to get semaphore handle: ", vr));
@@ -198,7 +201,10 @@ namespace dxvk {
     win32HandleInfo.handleType = m_info.sharedType;
 
     HANDLE sharedHandle = INVALID_HANDLE_VALUE;
-    VkResult vr = m_vkd->vkGetSemaphoreWin32HandleKHR(m_vkd->device(), &win32HandleInfo, &sharedHandle);
+    // Steamgrator: the driver may not have VK_KHR_external_semaphore_win32
+    VkResult vr = m_vkd->vkGetSemaphoreWin32HandleKHR
+      ? m_vkd->vkGetSemaphoreWin32HandleKHR(m_vkd->device(), &win32HandleInfo, &sharedHandle)
+      : VK_ERROR_EXTENSION_NOT_PRESENT;
     if (vr != VK_SUCCESS) {
       Logger::err(str::format("Failed to get semaphore handle: ", vr));
     } else if (m_info.sharedType == VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_WIN32_KMT_BIT) {

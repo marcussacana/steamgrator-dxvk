@@ -305,6 +305,17 @@ namespace dxvk {
       pVideoMemoryInfo->AvailableForReservation += memInfo.heaps[i].heapSize / 2;
     }
 
+    // Games that size their textures by the budget would ignore the limit in GetDesc
+    const DxgiOptions* options = m_factory->GetOptions();
+    VkDeviceSize limit = MemorySegmentGroup == DXGI_MEMORY_SEGMENT_GROUP_LOCAL
+      ? options->maxDeviceMemory
+      : options->maxSharedMemory;
+
+    if (limit > 0 && limit < pVideoMemoryInfo->Budget) {
+      pVideoMemoryInfo->Budget = limit;
+      pVideoMemoryInfo->AvailableForReservation = std::min<UINT64>(pVideoMemoryInfo->AvailableForReservation, limit / 2);
+    }
+
     // We don't implement reservation, but the observable
     // behaviour should match that of Windows drivers
     uint32_t segmentId = uint32_t(MemorySegmentGroup);

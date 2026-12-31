@@ -100,6 +100,21 @@ namespace dxvk {
             DxvkPipelinePriority            priority);
 
     /**
+     * \brief Runs a short task on a worker thread
+     *
+     * For work that must not block the caller and does not deserve
+     * a thread of its own. Not counted in the worker statistics.
+     * \param [in] task Task to run
+     */
+    void runTask(
+            std::function<void ()>          task);
+
+    /**
+     * \brief Number of pipeline libraries waiting at normal priority
+     */
+    size_t queuedLibraryCount();
+
+    /**
      * \brief Stops all worker threads
      *
      * Stops threads and waits for their current work
@@ -137,6 +152,7 @@ namespace dxvk {
 
     dxvk::mutex                       m_lock;
     std::array<PipelineBucket, 3>     m_buckets;
+    std::queue<std::function<void ()>> m_tasks;
 
     bool                              m_workersRunning = false;
     std::vector<dxvk::thread>         m_workers;
@@ -263,6 +279,15 @@ namespace dxvk {
       const Rc<DxvkShader>&         shader);
 
     /**
+     * \brief Runs a short task on a worker thread
+     * \param [in] task Task to run
+     */
+    void runTask(
+            std::function<void ()>        task) {
+      m_workers.runTask(std::move(task));
+    }
+
+    /**
      * \brief Retrieves total pipeline count
      * \returns Number of compute/graphics pipelines
      */
@@ -286,6 +311,7 @@ namespace dxvk {
     DxvkDevice*               m_device;
     DxvkPipelineWorkers       m_workers;
     DxvkPipelineStats         m_stats;
+
     
     dxvk::mutex m_layoutMutex;
     

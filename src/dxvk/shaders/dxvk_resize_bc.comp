@@ -1,0 +1,348 @@
+#version 460
+
+#extension GL_EXT_buffer_reference2 : enable
+#extension GL_EXT_control_flow_attributes : enable
+#extension GL_EXT_nonuniform_qualifier : enable
+#extension GL_EXT_samplerless_texture_functions : enable
+#extension GL_EXT_scalar_block_layout : enable
+
+/* Samples an image at another size and compresses the result. One
+ * invocation writes one block. */
+layout(local_size_x = 8, local_size_y = 8) in;
+
+/* 1, 3, 4, 5 or 7, for BC1 to BC7 */
+layout(constant_id = 0) const uint c_mode = 7u;
+
+layout(set = 0, binding = 0) uniform sampler s_samplers[];
+layout(set = 1, binding = 0) uniform texture2D s_image;
+layout(set = 1, binding = 1) uniform texture2D s_old;
+
+layout(buffer_reference, buffer_reference_align = 4, scalar)
+writeonly buffer block_buffer_t {
+  uint data[];
+};
+
+layout(push_constant, scalar)
+uniform push_data_t {
+  block_buffer_t blocks;
+  vec2 scale;
+  vec2 bias;
+  vec2 lo;
+  vec2 hi;
+  uvec2 dst_offset;
+  uvec2 dst_extent;
+  uint sampler_index;
+  uint is_srgb;
+  uint is_old_srgb;
+  uint keep_outside;
+} args;
+
+vec4 g_px[16];
+float g_use[16];
+
+
+float mean_axis(bool use_alpha, out vec4 mean, out vec4 axis, out vec2 range) {
+  float count = 0.0;
+  mean = vec4(0.0);
+
+  for (uint i = 0u; i < 16u; i++) {
+    mean += g_px[i] * g_use[i];
+    count += g_use[i];
+  }
+
+  mean /= max(count, 1.0);
+  mat4 cov = mat4(0.0);
+
+  for (uint i = 0u; i < 16u; i++) {
+    vec4 d = (g_px[i] - mean) * g_use[i];
+
+    if (!use_alpha)
+      d.w = 0.0;
+
+    cov += outerProduct(d, d);
+  }
+
+  /* The row with the largest variance has the right signs to start with */
+  vec4 diag = vec4(cov[0][0], cov[1][1], cov[2][2], cov[3][3]);
+  float top = max(max(diag.x, diag.y), max(diag.z, diag.w));
+  axis = top == diag.x ? cov[0] : top == diag.y ? cov[1] : top == diag.z ? cov[2] : cov[3];
+
+  for (uint i = 0u; i < 4u; i++) {
+    vec4 v = cov * axis;
+    float len = max(max(abs(v.x), abs(v.y)), max(abs(v.z), abs(v.w)));
+
+    if (len > 0.0)
+      axis = v / len;
+  }
+
+  axis = dot(axis, axis) > 0.0 ? normalize(axis) : vec4(0.0);
+  range = vec2(0.0);
+
+  for (uint i = 0u; i < 16u; i++) {
+    float t = dot(g_px[i] - mean, axis) * g_use[i];
+    range = vec2(min(range.x, t), max(range.y, t));
+  }
+
+  return count;
+}
+
+
+/* Least squares endpoints for the weights of e1 */
+void refine(float weights[16], inout vec4 e0, inout vec4 e1) {
+  float aa = 0.0, ab = 0.0, bb = 0.0;
+  vec4 ax = vec4(0.0), bx = vec4(0.0);
+
+  for (uint i = 0u; i < 16u; i++) {
+    float b = weights[i] * g_use[i];
+    float a = (1.0 - weights[i]) * g_use[i];
+    aa += a * a;
+    ab += a * b;
+    bb += b * b;
+    ax += a * g_px[i];
+    bx += b * g_px[i];
+  }
+
+  float det = aa * bb - ab * ab;
+
+  if (abs(det) > 1e-4) {
+    e0 = clamp((ax * bb - bx * ab) / det, 0.0, 1.0);
+    e1 = clamp((bx * aa - ax * ab) / det, 0.0, 1.0);
+  }
+}
+
+
+uint to_565(vec3 c) {
+  uvec3 q = uvec3(round(clamp(c, 0.0, 1.0) * vec3(31.0, 63.0, 31.0)));
+  return (q.x << 11u) | (q.y << 5u) | q.z;
+}
+
+
+vec3 from_565(uint v) {
+  return vec3(float(v >> 11u) / 31.0, float((v >> 5u) & 63u) / 63.0, float(v & 31u) / 31.0);
+}
+
+
+uvec2 encode_bc1(bool can_cut) {
+  bool cut = false;
+
+  for (uint i = 0u; i < 16u; i++) {
+    g_use[i] = can_cut && g_px[i].w < 0.5 ? 0.0 : 1.0;
+    cut = cut || g_use[i] == 0.0;
+  }
+
+  vec4 mean, axis;
+  vec2 range;
+
+  if (mean_axis(false, mean, axis, range) == 0.0)
+    return uvec2(0u, ~0u);
+
+  vec4 e0 = clamp(mean + axis * range.x, 0.0, 1.0);
+  vec4 e1 = clamp(mean + axis * range.y, 0.0, 1.0);
+
+  float steps = cut ? 2.0 : 3.0;
+  uint c0 = 0u, c1 = 0u, bits = 0u;
+  float weights[16];
+
+  [[unroll]] for (uint n = 0u; n < 2u; n++) {
+    c0 = to_565(e0.xyz);
+    c1 = to_565(e1.xyz);
+
+    /* The order of the colors selects whether index 3 is transparent */
+    if ((c0 < c1) != cut) {
+      uint t = c0; c0 = c1; c1 = t;
+    }
+
+    vec3 f = from_565(c0);
+    vec3 d = from_565(c1) - f;
+    float inv = dot(d, d) > 0.0 ? 1.0 / dot(d, d) : 0.0;
+    bits = 0u;
+
+    for (uint i = 0u; i < 16u; i++) {
+      float k = clamp(round(dot(g_px[i].xyz - f, d) * inv * steps), 0.0, steps);
+      weights[i] = k / steps;
+      uint index = k == 0.0 ? 0u : k == steps ? 1u : uint(k) + 1u;
+      bits |= (g_use[i] == 0.0 ? 3u : index) << (2u * i);
+    }
+
+    if (n == 0u)
+      refine(weights, e0, e1);
+  }
+
+  return uvec2(c0 | (c1 << 16u), bits);
+}
+
+
+uvec2 encode_bc4(uint channel) {
+  float lo = 1.0, hi = 0.0;
+
+  for (uint i = 0u; i < 16u; i++) {
+    lo = min(lo, g_px[i][channel]);
+    hi = max(hi, g_px[i][channel]);
+  }
+
+  uint r0 = uint(round(hi * 255.0));
+  uint r1 = uint(round(lo * 255.0));
+  uvec2 result = uvec2(r0 | (r1 << 8u), 0u);
+
+  if (r0 == r1)
+    return result;
+
+  float s = 7.0 * 255.0 / float(r0 - r1);
+
+  for (uint i = 0u; i < 16u; i++) {
+    uint k = 7u - uint(clamp(round((g_px[i][channel] - float(r1) / 255.0) * s), 0.0, 7.0));
+    k = k == 0u ? 0u : k == 7u ? 1u : k + 1u;
+
+    uint pos = 16u + 3u * i;
+
+    if (pos < 32u) {
+      result.x |= k << pos;
+
+      if (pos > 29u)
+        result.y |= k >> (32u - pos);
+    } else {
+      result.y |= k << (pos - 32u);
+    }
+  }
+
+  return result;
+}
+
+
+/* 7 bits per channel and one that all channels share */
+void quant_bc7(vec4 e, out uvec4 q, out uint p) {
+  uvec4 q0 = uvec4(clamp(round(e * 127.5), 0.0, 127.0));
+  uvec4 q1 = uvec4(clamp(round(e * 127.5 - 0.5), 0.0, 127.0));
+  vec4 d0 = e - vec4(q0 * 2u) / 255.0;
+  vec4 d1 = e - vec4(q1 * 2u + 1u) / 255.0;
+
+  /* Opaque must stay opaque */
+  bool odd = e.w >= 1.0 || dot(d1, d1) < dot(d0, d0);
+  p = odd ? 1u : 0u;
+  q = odd ? q1 : q0;
+}
+
+
+void put(inout uvec4 block, inout uint pos, uint value, uint bits) {
+  uint word = pos >> 5u;
+  uint shift = pos & 31u;
+  block[word] |= value << shift;
+
+  if (shift + bits > 32u)
+    block[word + 1u] |= value >> (32u - shift);
+
+  pos += bits;
+}
+
+
+/* Mode 6: one pair of RGBA endpoints, 16 weights */
+uvec4 encode_bc7() {
+  for (uint i = 0u; i < 16u; i++)
+    g_use[i] = 1.0;
+
+  vec4 mean, axis;
+  vec2 range;
+  mean_axis(true, mean, axis, range);
+
+  vec4 e0 = clamp(mean + axis * range.x, 0.0, 1.0);
+  vec4 e1 = clamp(mean + axis * range.y, 0.0, 1.0);
+
+  uvec4 q0, q1;
+  uint p0, p1;
+  uint index[16];
+  float weights[16];
+
+  [[unroll]] for (uint n = 0u; n < 2u; n++) {
+    quant_bc7(e0, q0, p0);
+    quant_bc7(e1, q1, p1);
+
+    vec4 f = vec4(q0 * 2u + p0) / 255.0;
+    vec4 d = vec4(q1 * 2u + p1) / 255.0 - f;
+    float inv = dot(d, d) > 0.0 ? 1.0 / dot(d, d) : 0.0;
+
+    for (uint i = 0u; i < 16u; i++) {
+      index[i] = uint(clamp(round(dot(g_px[i] - f, d) * inv * 15.0), 0.0, 15.0));
+      weights[i] = float((index[i] * 64u + 7u) / 15u) / 64.0;
+    }
+
+    if (n == 0u)
+      refine(weights, e0, e1);
+  }
+
+  /* The top bit of the first index is not stored */
+  if (index[0] >= 8u) {
+    uvec4 tq = q0; q0 = q1; q1 = tq;
+    uint tp = p0; p0 = p1; p1 = tp;
+
+    for (uint i = 0u; i < 16u; i++)
+      index[i] = 15u - index[i];
+  }
+
+  uvec4 block = uvec4(0u);
+  uint pos = 0u;
+
+  put(block, pos, 64u, 7u);
+
+  for (uint i = 0u; i < 4u; i++) {
+    put(block, pos, q0[i], 7u);
+    put(block, pos, q1[i], 7u);
+  }
+
+  put(block, pos, p0, 1u);
+  put(block, pos, p1, 1u);
+  put(block, pos, index[0], 3u);
+
+  for (uint i = 1u; i < 16u; i++)
+    put(block, pos, index[i], 4u);
+
+  return block;
+}
+
+
+void main() {
+  uvec2 blocks = (args.dst_extent + 3u) / 4u;
+
+  if (any(greaterThanEqual(gl_GlobalInvocationID.xy, blocks)))
+    return;
+
+  vec2 inv_size = 1.0 / vec2(textureSize(s_image, 0));
+
+  for (uint i = 0u; i < 16u; i++) {
+    uvec2 pos = min(gl_GlobalInvocationID.xy * 4u + uvec2(i & 3u, i >> 2u), args.dst_extent - 1u);
+    vec2 coord = (vec2(args.dst_offset + pos) + 0.5) * args.scale + args.bias;
+    vec4 c = textureLod(sampler2D(s_image, s_samplers[args.sampler_index]), clamp(coord, args.lo, args.hi) * inv_size, 0.0);
+    bool is_srgb = args.is_srgb != 0u;
+
+    if (args.keep_outside != 0u && (any(lessThan(coord, args.lo - 0.5)) || any(greaterThanEqual(coord, args.hi + 0.5)))) {
+      c = texelFetch(s_old, ivec2(args.dst_offset + pos), 0);
+      is_srgb = args.is_old_srgb != 0u;
+    }
+
+    if (is_srgb)
+      c.xyz = mix(1.055 * pow(max(c.xyz, vec3(0.0)), vec3(1.0 / 2.4)) - 0.055, c.xyz * 12.92, lessThanEqual(c.xyz, vec3(0.0031308)));
+
+    g_px[i] = clamp(c, 0.0, 1.0);
+  }
+
+  uint index = gl_GlobalInvocationID.y * blocks.x + gl_GlobalInvocationID.x;
+  uvec4 block = uvec4(0u);
+
+  if (c_mode == 1u)
+    block.xy = encode_bc1(true);
+  else if (c_mode == 3u)
+    block = uvec4(encode_bc4(3u), encode_bc1(false));
+  else if (c_mode == 4u)
+    block.xy = encode_bc4(0u);
+  else if (c_mode == 5u)
+    block = uvec4(encode_bc4(0u), encode_bc4(1u));
+  else
+    block = encode_bc7();
+
+  if (c_mode == 1u || c_mode == 4u) {
+    args.blocks.data[2u * index + 0u] = block.x;
+    args.blocks.data[2u * index + 1u] = block.y;
+  } else {
+    for (uint i = 0u; i < 4u; i++)
+      args.blocks.data[4u * index + i] = block[i];
+  }
+}

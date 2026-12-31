@@ -7,7 +7,13 @@
 #include "../util/util_win32_compat.h"
 
 namespace dxvk {
-  
+
+  static std::atomic<uint64_t> s_droppedSize = { 0u };
+  static std::atomic<uint64_t> s_droppedPeak = { 0u };
+  static std::atomic<uint32_t> s_droppedCount = { 0u };
+  static std::atomic<uint64_t> s_keptSize = { 0u };
+
+
   D3D11CommonTexture::D3D11CommonTexture(
           ID3D11Resource*             pInterface,
           D3D11Device*                pDevice,
@@ -24,6 +30,7 @@ namespace dxvk {
     DXGI_VK_FORMAT_FAMILY formatFamily = m_device->LookupFamily(m_desc.Format, formatMode);
     DXGI_VK_FORMAT_INFO   formatPacked = m_device->LookupPackedFormat(m_desc.Format, formatMode);
     m_packedFormat = formatPacked.Format;
+    m_imageMips = m_desc.MipLevels;
 
     DxvkImageCreateInfo imageInfo;
     imageInfo.type            = GetVkImageType();
@@ -215,6 +222,9 @@ namespace dxvk {
     if (m_mapMode == D3D11_COMMON_TEXTURE_MAP_MODE_STAGING)
       return;
 
+    if (!vkImage && m_11on12.Resource == nullptr)
+      DropMips(&imageInfo);
+
     // We must keep LINEAR images in GENERAL layout, but we
     // can choose a better layout for the image based on how
     // it is going to be used by the game.
@@ -263,7 +273,220 @@ namespace dxvk {
   
   
   D3D11CommonTexture::~D3D11CommonTexture() {
-    
+    s_droppedSize -= m_droppedSize;
+
+    if (m_localShare != nullptr)
+      m_localShare->Unregister();
+  }
+
+
+  void D3D11CommonTexture::DropMips(
+          DxvkImageCreateInfo*  pImageInfo) {
+    constexpr uint32_t MinScaledSize = 128u;
+
+    uint32_t limit = std::max(m_device->GetOptions()->maxTextureSize, 0);
+    uint32_t scale = std::clamp(m_device->GetOptions()->textureScale, 1, 100);
+
+    if (!limit && scale == 100u)
+      return;
+
+    auto longSide = [&] (uint32_t Level) {
+      VkExtent3D extent = MipLevelExtent(Level);
+      return std::max(extent.width, extent.height);
+    };
+
+    uint32_t drop = 0u;
+
+    while ((100u >> (drop + 1u)) >= scale && longSide(drop + 1u) >= MinScaledSize)
+      drop += 1u;
+
+    while (limit && longSide(drop) > limit)
+      drop += 1u;
+
+    // What the mip levels can not do is left to the GPU
+    uint32_t rest = 100u >> drop;
+    bool resize = scale < rest && DxvkMetaResizeObjects::getMode(pImageInfo->format)
+      && longSide(drop) * scale / rest >= MinScaledSize;
+
+    if (!drop && !resize && scale == 100u)
+      return;
+
+    auto formatInfo = lookupFormatInfo(m_packedFormat);
+
+    auto levelSize = [&] (uint32_t Level) {
+      return util::computeImageDataSize(m_packedFormat, MipLevelExtent(Level), formatInfo->aspectMask) * m_desc.ArraySize;
+    };
+
+    // Anything the GPU writes, or that is visible outside of the
+    // device, must keep the size that the app knows about.
+    bool canDrop = m_dimension == D3D11_RESOURCE_DIMENSION_TEXTURE2D
+      && m_desc.BindFlags == D3D11_BIND_SHADER_RESOURCE
+      && !(m_desc.MiscFlags & ~(D3D11_RESOURCE_MISC_TEXTURECUBE | D3D11_RESOURCE_MISC_RESOURCE_CLAMP))
+      && m_desc.SampleDesc.Count == 1u
+      && m_desc.MipLevels > 1u
+      && m_mapMode == D3D11_COMMON_TEXTURE_MAP_MODE_NONE
+      && !m_dxgiUsage
+      && !pImageInfo->shared
+      && formatInfo->aspectMask == VK_IMAGE_ASPECT_COLOR_BIT;
+
+    if (!canDrop && !drop && !resize)
+      return;
+
+    if (!canDrop) {
+      uint64_t size = levelSize(0);
+      uint64_t total = s_keptSize += size;
+
+      if ((total >> 26u) != ((total - size) >> 26u))
+        Logger::info(str::format("D3D11: texture limit: ", total >> 20u, " MiB so far in larger textures that must keep their size, last one ",
+          m_desc.Width, "x", m_desc.Height, ", ", m_desc.MipLevels, " levels, bind flags 0x", std::hex, m_desc.BindFlags));
+      return;
+    }
+
+    // With a scale, two textures that share levels do not leave out the
+    // same ones, so a copy may need one that its source does not have.
+    if (scale < 100u)
+      m_missingLevels.resize(m_desc.ArraySize);
+
+    m_droppedMips = std::min(drop, m_desc.MipLevels - 1u);
+    m_resized = resize && m_droppedMips == drop;
+
+    if (!m_droppedMips && !m_resized)
+      return;
+
+    pImageInfo->extent = MipLevelExtent(m_droppedMips);
+
+    if (m_resized) {
+      pImageInfo->extent.width = std::max(pImageInfo->extent.width * scale / rest, 1u);
+      pImageInfo->extent.height = std::max(pImageInfo->extent.height * scale / rest, 1u);
+    }
+
+    m_imageMips = std::min(m_desc.MipLevels - m_droppedMips, util::computeMipLevelCount(pImageInfo->extent));
+    pImageInfo->mipLevels = m_imageMips;
+
+    for (uint32_t i = 0; i < m_desc.MipLevels; i++)
+      m_droppedSize += levelSize(i);
+
+    for (uint32_t i = 0; i < m_imageMips; i++) {
+      m_droppedSize -= m_desc.ArraySize * util::computeImageDataSize(m_packedFormat,
+        util::computeMipLevelExtent(pImageInfo->extent, i), formatInfo->aspectMask);
+    }
+
+    uint32_t count = ++s_droppedCount;
+    uint64_t total = s_droppedSize += m_droppedSize;
+    uint64_t peak = s_droppedPeak.load();
+
+    if (count == 1u || total >= peak + (uint64_t(64u) << 20u)) {
+      s_droppedPeak = total;
+      Logger::info(str::format("D3D11: texture limit ", limit, " pixels, ", scale, "%: ", total >> 20u, " MiB saved, ", count, " textures made smaller so far"));
+    }
+  }
+
+
+  DxvkImageResizeRegion D3D11CommonTexture::GetResizeRegion(
+    const D3D11CommonTexture*   pDst,
+          uint32_t              DstLevel,
+          VkOffset3D            DstOffset,
+    const D3D11CommonTexture*   pSrc,
+          uint32_t              SrcLevel,
+          VkOffset3D            SrcOffset,
+          VkExtent3D            Extent) {
+    auto getSizes = [&] (const D3D11CommonTexture* pTexture, uint32_t Level) {
+      if (!pTexture)
+        return std::make_pair(Extent, Extent);
+
+      uint32_t imageLevel = Level;
+      pTexture->GetImageMipLevel(imageLevel);
+      return std::make_pair(pTexture->MipLevelExtent(Level), pTexture->GetImage()->mipLevelExtent(imageLevel));
+    };
+
+    auto [dstFull, dstReal] = getSizes(pDst, DstLevel);
+    auto [srcFull, srcReal] = getSizes(pSrc, SrcLevel);
+
+    // Whole blocks that the region touches
+    auto getSpan = [] (int32_t Offset, uint32_t Size, uint32_t Full, uint32_t Real) {
+      uint32_t lo = uint32_t(uint64_t(Offset) * Real / Full) & ~3u;
+      uint32_t hi = uint32_t((uint64_t(Offset + Size) * Real + Full - 1u) / Full);
+      return std::make_pair(lo, std::min(align(hi, 4u), Real) - lo);
+    };
+
+    auto [x, w] = getSpan(DstOffset.x, Extent.width, dstFull.width, dstReal.width);
+    auto [y, h] = getSpan(DstOffset.y, Extent.height, dstFull.height, dstReal.height);
+
+    DxvkImageResizeRegion result;
+    result.dstOffset = { int32_t(x), int32_t(y), 0 };
+    result.dstExtent = { w, h, 1u };
+
+    // The outer blocks may have texels that the region does not touch
+    result.keepOutside = pDst && (Extent.width < dstFull.width || Extent.height < dstFull.height);
+
+    auto setAxis = [&] (uint32_t Axis, float DstFull, float DstReal, float SrcFull, float SrcReal, float DstPos, float SrcPos, float Size) {
+      float srcScale = SrcReal / SrcFull;
+      result.scale[Axis] = DstFull / DstReal * srcScale;
+      result.bias[Axis] = (SrcPos - DstPos) * srcScale;
+      result.lo[Axis] = SrcPos * srcScale + 0.5f;
+      result.hi[Axis] = std::max((SrcPos + Size) * srcScale - 0.5f, result.lo[Axis]);
+    };
+
+    setAxis(0, dstFull.width, dstReal.width, srcFull.width, srcReal.width, DstOffset.x, SrcOffset.x, Extent.width);
+    setAxis(1, dstFull.height, dstReal.height, srcFull.height, srcReal.height, DstOffset.y, SrcOffset.y, Extent.height);
+    return result;
+  }
+
+
+  bool D3D11CommonTexture::IsLevelMissingSlow(
+    const VkImageSubresourceLayers& Layers) const {
+    std::lock_guard lock(m_missingMutex);
+
+    for (uint32_t i = 0; i < Layers.layerCount; i++) {
+      if (m_missingLevels.at(Layers.baseArrayLayer + i) & (1u << Layers.mipLevel))
+        return true;
+    }
+
+    return false;
+  }
+
+
+  void D3D11CommonTexture::SetLevelMissingSlow(
+    const VkImageSubresourceLayers& Layers,
+          bool                      Missing) {
+    std::lock_guard lock(m_missingMutex);
+    uint32_t bit = 1u << Layers.mipLevel;
+
+    for (uint32_t i = 0; i < Layers.layerCount; i++) {
+      uint32_t& levels = m_missingLevels.at(Layers.baseArrayLayer + i);
+      levels = Missing ? levels | bit : levels & ~bit;
+    }
+
+    uint32_t all = 0u;
+
+    for (uint32_t levels : m_missingLevels)
+      all |= levels;
+
+    m_firstLevel = all ? 32u - bit::lzcnt(all) : 0u;
+  }
+
+
+  Rc<D3D11LocalShare> D3D11CommonTexture::GetLocalShare() {
+    std::lock_guard lock(m_localShareMutex);
+
+    if (m_localShare == nullptr && D3D11LocalShare::IsSupported(m_device->GetDXVKDevice().ptr(), m_desc, m_packedFormat)) {
+      m_localShare = new D3D11LocalShare(m_device->GetDXVKDevice().ptr(), m_desc, m_image, m_packedFormat);
+      m_localShare->Register();
+
+      // Copy what was already written, there may be no other flush before D3D12 reads it
+      m_device->FlushInitCommands();
+      Rc<sync::Fence> fence = new sync::Fence();
+      m_device->GetContext()->InjectCs(DxvkCsQueue::Ordered, [cShare = m_localShare, fence] (DxvkContext* ctx) {
+        cShare->CopyIfChanged(ctx);
+        ctx->signal(fence, 1u);
+        ctx->flushCommandList(nullptr, nullptr);
+      });
+      fence->wait(1u);
+
+      Logger::info("D3D11: Texture shared through system memory, D3D12 can open it");
+    }
+
+    return m_localShare;
   }
   
   

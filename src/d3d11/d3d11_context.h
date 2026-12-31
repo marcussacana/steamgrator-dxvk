@@ -951,6 +951,28 @@ namespace dxvk {
             VkDeviceSize                      SrcOffset,
             VkDeviceSize                      ByteCount);
 
+    void CopyResizedImage(
+            D3D11CommonTexture*               pDstTexture,
+      const VkImageSubresourceLayers*         pDstLayers,
+            VkImageSubresourceLayers          DstImageLayers,
+            VkOffset3D                        DstOffset,
+            D3D11CommonTexture*               pSrcTexture,
+      const VkImageSubresourceLayers*         pSrcLayers,
+            VkImageSubresourceLayers          SrcImageLayers,
+            VkOffset3D                        SrcOffset,
+            VkExtent3D                        Extent);
+
+    void ResizeBufferToImage(
+            D3D11CommonTexture*               pDstTexture,
+            uint32_t                          DstLevel,
+      const VkImageSubresourceLayers&         DstImageLayers,
+            VkOffset3D                        DstOffset,
+            VkExtent3D                        Extent,
+            Rc<DxvkBuffer>                    SrcBuffer,
+            VkDeviceSize                      SrcOffset,
+            VkDeviceSize                      SrcRowPitch,
+            VkDeviceSize                      SrcDepthPitch);
+
     void CopyImage(
             D3D11CommonTexture*               pDstTexture,
       const VkImageSubresourceLayers*         pDstLayers,

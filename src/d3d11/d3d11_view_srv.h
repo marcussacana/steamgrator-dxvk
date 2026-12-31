@@ -58,6 +58,9 @@ namespace dxvk {
     }
     
     Rc<DxvkImageView> GetImageView() const {
+      if (unlikely(m_firstLevel && m_firstLevel->load(std::memory_order_relaxed) > m_info.Image.MinLevel))
+        return GetPartialImageView();
+
       return m_imageView;
     }
 
@@ -87,9 +90,12 @@ namespace dxvk {
     D3D11_VK_VIEW_INFO                m_info;
     Rc<DxvkBufferView>                m_bufferView;
     Rc<DxvkImageView>                 m_imageView;
+    const std::atomic<uint32_t>*      m_firstLevel = nullptr;
     D3D10ShaderResourceView           m_d3d10;
 
     D3DDestructionNotifier            m_destructionNotifier;
+
+    Rc<DxvkImageView> GetPartialImageView() const;
 
   };
   

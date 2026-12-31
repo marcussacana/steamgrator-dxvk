@@ -1,3 +1,5 @@
+#include <chrono>
+#include <cstring>
 #include <iomanip>
 #include <version.h>
 
@@ -6,6 +8,71 @@
 #include "../util/util_time.h"
 
 namespace dxvk {
+
+  /**
+   * \brief In-memory file
+   *
+   * With one file call per field, the writer can not keep up with
+   * the game where file calls are slow (Wine on Horizon).
+   */
+  class DxvkMemoryFile : public util::FileIface {
+
+  public:
+
+    DxvkMemoryFile() = default;
+
+    explicit DxvkMemoryFile(std::vector<char>&& data)
+    : m_data(std::move(data)) { }
+
+    bool read(size_t offset, size_t size, void* data) {
+      if (offset > m_data.size() || size > m_data.size() - offset)
+        return false;
+
+      if (size)
+        std::memcpy(data, m_data.data() + offset, size);
+
+      return true;
+    }
+
+    bool write(size_t offset, size_t size, const void* data) {
+      if (offset > m_data.size())
+        return false;
+
+      if (size > m_data.size() - offset)
+        m_data.resize(offset + size);
+
+      if (size)
+        std::memcpy(m_data.data() + offset, data, size);
+
+      return true;
+    }
+
+    bool append(size_t size, const void* data) {
+      return write(m_data.size(), size, data);
+    }
+
+    size_t size() {
+      return m_data.size();
+    }
+
+    bool status() const {
+      return true;
+    }
+
+    bool flush() {
+      return true;
+    }
+
+    const std::vector<char>& data() const {
+      return m_data;
+    }
+
+  private:
+
+    std::vector<char> m_data;
+
+  };
+
 
   DxvkShaderCache::Instance DxvkShaderCache::s_instance;
 
@@ -79,6 +146,12 @@ namespace dxvk {
 
     if (m_lut.find(k) == m_lut.end()) {
       std::unique_lock lock(m_writeMutex);
+
+      // m_lut only holds what was on disk at startup, so the same shader
+      // could otherwise be queued and written more than once per session
+      if (!m_queuedKeys.insert(k).second)
+        return;
+
       m_writeQueue.push(std::move(shader));
       m_writeCond.notify_one();
 
@@ -122,6 +195,10 @@ namespace dxvk {
       if (parseLut())
         return Status::OpenReadWrite;
     }
+
+    // The files get truncated below, so entries parsed before a failure
+    // would point at data that no longer exists. Drop them.
+    m_lut.clear();
 
     if (openWriteOnlyLocked())
       return Status::OpenReadWrite;
@@ -200,11 +277,21 @@ namespace dxvk {
   bool DxvkShaderCache::parseLut() {
     LutHeader header;
 
+    // Read the whole look-up table with one call and parse it in memory
     size_t size = m_lutFile.size();
     size_t offset = 0u;
 
-    if (!readBytes(m_lutFile, header.magic.data(), offset, header.magic.size())
-     || !readString(m_lutFile, offset, header.versionString)) {
+    std::vector<char> lutData(size);
+
+    if (size && !m_lutFile.read(0u, size, lutData.data())) {
+      Logger::warn("Failed to read cache look-up table.");
+      return false;
+    }
+
+    util::File lut(Rc<util::FileIface>(new DxvkMemoryFile(std::move(lutData))));
+
+    if (!readBytes(lut, header.magic.data(), offset, header.magic.size())
+     || !readString(lut, offset, header.versionString)) {
       Logger::warn("Failed to parse cache file header.");
       return false;
     }
@@ -215,18 +302,93 @@ namespace dxvk {
       return false;
     }
 
+    uint64_t binSize = m_binFile.size();
+
+    uint32_t entryCount = 0u;
+    uint32_t duplicateCount = 0u;
+    uint32_t pastBinCount = 0u;
+
+    size_t entryStart = offset;
+    bool damaged = false;
+
     while (offset < size) {
       LutKey k;
       LutEntry e;
 
-      if (!readShaderLutEntry(k, e, offset)) {
-        Logger::warn("Failed to parse cache look-up table.");
-        return false;
+      entryStart = offset;
+
+      if (!readShaderLutEntry(lut, k, e, offset)) {
+        // Typically the tail of an entry that was being written when the
+        // process got killed. Keep everything before it instead of throwing
+        // the whole cache away.
+        damaged = true;
+        break;
       }
 
-      m_lut.insert_or_assign(k, e);
+      entryCount += 1u;
+
+      // Entry refers to binary data that never made it to disk
+      if (e.offset > binSize || uint64_t(e.binarySize) + uint64_t(e.metadataSize) > binSize - e.offset) {
+        pastBinCount += 1u;
+        continue;
+      }
+
+      if (!m_lut.insert_or_assign(k, e).second)
+        duplicateCount += 1u;
     }
 
+    Logger::info(str::format("Shader cache: ", m_lut.size(), " shaders in look-up table (",
+      entryCount, " entries, ", duplicateCount, " duplicates, ", pastBinCount, " past the end of the binary file; ",
+      size, " bytes look-up table, ", binSize, " bytes binary file)"));
+
+    if (damaged) {
+      Logger::warn(str::format("Shader cache: look-up table damaged at offset ", entryStart,
+        " of ", size, ", keeping the ", entryCount, " entries before it"));
+    }
+
+    if (damaged || pastBinCount)
+      return rewriteLutLocked();
+
+    return true;
+  }
+
+
+  bool DxvkShaderCache::rewriteLutLocked() {
+    // Appending after a damaged tail would make every later entry
+    // unreadable, so write the valid entries out to a fresh file.
+    Rc<DxvkMemoryFile> data = new DxvkMemoryFile();
+    util::File stream(data);
+
+    LutHeader header = { };
+    header.magic = { 'D', 'X', 'V', 'K' };
+    header.versionString = DXVK_VERSION;
+
+    bool status = writeHeader(stream, header);
+
+    for (const auto& e : m_lut) {
+      status = status && writeShaderLutKey(stream, e.first.name, e.first.createInfo)
+                      && write(stream, e.second);
+    }
+
+    auto path = m_filePaths.directory + env::PlatformDirSlash + m_filePaths.lutFile;
+
+    auto flags = util::FileFlags(
+      util::FileFlag::AllowRead,
+      util::FileFlag::AllowWrite,
+      util::FileFlag::Truncate,
+      util::FileFlag::Exclusive);
+
+    status = status && m_lutFile.open(path, flags)
+                    && m_lutFile.append(data->data().size(), data->data().data());
+
+    m_lutFile.flush();
+
+    if (!status) {
+      Logger::warn(str::format("Shader cache: failed to rewrite ", path));
+      return false;
+    }
+
+    Logger::info(str::format("Shader cache: rewrote look-up table with ", m_lut.size(), " entries"));
     return true;
   }
 
@@ -256,31 +418,41 @@ namespace dxvk {
   }
 
 
+  bool DxvkShaderCache::writeShaderLutKey(util::File& stream, const std::string& name, const DxvkIrShaderCreateInfo& createInfo) {
+    return writeString(stream, name)
+        && writeShaderCreateInfo(stream, createInfo);
+  }
+
+
   Rc<DxvkIrShader> DxvkShaderCache::loadCachedShaderLocked(const LutKey& key, const LutEntry& entry) {
-    std::vector<uint8_t> ir(entry.binarySize);
+    // Read binary and metadata with one call, then parse them in memory
+    std::vector<char> data(size_t(entry.binarySize) + size_t(entry.metadataSize));
 
-    size_t offset = entry.offset;
-
-    if (!readBytes(m_binFile, ir.data(), offset, entry.binarySize)) {
+    if (!m_binFile.read(entry.offset, data.size(), data.data())) {
       Logger::warn("Failed to read cached shader binary");
       return nullptr;
     }
+
+    std::vector<uint8_t> ir(data.begin(), data.begin() + entry.binarySize);
 
     if (entry.checksum != bit::fnv1a_hash(ir.data(), ir.size())) {
       Logger::warn("Checksum mismatch for cached shader");
       return nullptr;
     }
 
+    util::File stream(Rc<util::FileIface>(new DxvkMemoryFile(std::move(data))));
+    size_t offset = entry.binarySize;
+
     DxvkShaderMetadata metadata;
 
-    if (!readShaderMetadata(m_binFile, offset, metadata)) {
+    if (!readShaderMetadata(stream, offset, metadata)) {
       Logger::warn("Failed to read cached shader metadata");
       return nullptr;
     }
 
     DxvkPipelineLayoutBuilder layout;
 
-    if (!readShaderLayout(m_binFile, offset, layout)) {
+    if (!readShaderLayout(stream, offset, layout)) {
       Logger::warn("Failed to read cached shader binding layout");
       return nullptr;
     }
@@ -289,20 +461,64 @@ namespace dxvk {
   }
 
 
-  bool DxvkShaderCache::writeShaderLutEntry(DxvkIrShader& shader, const LutEntry& entry) {
-    return writeString(m_lutFile, shader.debugName())
-        && writeShaderCreateInfo(m_lutFile, shader.getShaderCreateInfo())
-        && write(m_lutFile, entry);
+  bool DxvkShaderCache::writeShaderLutEntry(util::File& stream, DxvkIrShader& shader, const LutEntry& entry) {
+    return writeShaderLutKey(stream, shader.debugName(), shader.getShaderCreateInfo())
+        && write(stream, entry);
   }
 
 
-  bool DxvkShaderCache::writeShaderToCache(DxvkIrShader& shader) {
-    auto entry = writeShaderBinary(m_binFile, shader);
+  bool DxvkShaderCache::writeShaderBatch(const std::vector<Rc<DxvkIrShader>>& batch) {
+    // This may still have to convert shaders, so do it before taking
+    // the file lock that lookups wait for.
+    Rc<DxvkMemoryFile> binData = new DxvkMemoryFile();
+    util::File binStream(binData);
 
-    if (!entry)
+    std::vector<LutEntry> entries;
+    entries.reserve(batch.size());
+
+    for (const auto& shader : batch) {
+      auto entry = writeShaderBinary(binStream, *shader);
+
+      if (!entry)
+        return false;
+
+      entries.push_back(*entry);
+    }
+
+    std::unique_lock fileLock(m_fileMutex);
+
+    uint64_t binBase = m_binFile.size();
+
+    Rc<DxvkMemoryFile> lutData = new DxvkMemoryFile();
+    util::File lutStream(lutData);
+
+    for (size_t i = 0u; i < batch.size(); i++) {
+      entries[i].offset += binBase;
+
+      if (!writeShaderLutEntry(lutStream, *batch[i], entries[i]))
+        return false;
+    }
+
+    // Binary data goes to disk before the look-up table entries that
+    // point to it, so a killed process cannot leave dangling entries.
+    if (!m_binFile.append(binData->data().size(), binData->data().data()))
       return false;
 
-    return writeShaderLutEntry(shader, *entry);
+    bool flushed = m_binFile.flush();
+
+    if (!m_lutFile.append(lutData->data().size(), lutData->data().data()))
+      return false;
+
+    flushed = m_lutFile.flush() && flushed;
+
+    fileLock.unlock();
+
+    if (!flushed && !m_flushWarned) {
+      Logger::warn("Shader cache: flushing the cache files failed, a killed process may lose recent entries");
+      m_flushWarned = true;
+    }
+
+    return true;
   }
 
 
@@ -427,6 +643,10 @@ namespace dxvk {
     uint32_t xfbCount = 0u;
     status = status && read(stream, offset, xfbCount);
 
+    // A damaged entry must not make us allocate gigabytes
+    if (!status || xfbCount > 64u)
+      return false;
+
     key.createInfo.xfbEntries.resize(xfbCount);
 
     for (uint32_t i = 0u; i < xfbCount; i++)
@@ -436,53 +656,50 @@ namespace dxvk {
   }
 
 
-  bool DxvkShaderCache::readShaderLutEntry(LutKey& key, LutEntry& entry, size_t& offset) {
-    return readShaderLutKey(m_lutFile, offset, key) && read(m_lutFile, offset, entry);
+  bool DxvkShaderCache::readShaderLutEntry(util::File& stream, LutKey& key, LutEntry& entry, size_t& offset) {
+    return readShaderLutKey(stream, offset, key) && read(stream, offset, entry);
   }
 
 
   void DxvkShaderCache::runWriter() {
-    small_vector<Rc<DxvkIrShader>, 128u> localQueue;
+    // Small batches, so that a killed process loses little work
+    constexpr size_t MaxBatchSize = 32u;
+
+    std::vector<Rc<DxvkIrShader>> batch;
+    batch.reserve(MaxBatchSize);
 
     env::setThreadName("dxvk-cache");
 
     bool stop = false;
 
     while (!stop) {
-      std::unique_lock lock(m_writeMutex);
+      { std::unique_lock lock(m_writeMutex);
 
-      m_writeCond.wait(lock, [this] {
-        return !m_writeQueue.empty();
-      });
+        m_writeCond.wait(lock, [this] {
+          return !m_writeQueue.empty();
+        });
 
-      auto entry = std::move(m_writeQueue.front());
-      m_writeQueue.pop();
+        while (!m_writeQueue.empty() && batch.size() < MaxBatchSize) {
+          auto entry = std::move(m_writeQueue.front());
+          m_writeQueue.pop();
 
-      lock.unlock();
+          if (!entry) {
+            stop = true;
+            break;
+          }
 
-      stop = !entry;
-      bool drain = stop;
-
-      if (entry) {
-        localQueue.push_back(std::move(entry));
-        drain = localQueue.size() == localQueue.capacity();
+          batch.push_back(std::move(entry));
+        }
       }
 
-      if (drain) {
-        std::unique_lock fileLock(m_fileMutex);
-
-        for (const auto& shader : localQueue) {
-          if (!writeShaderToCache(*shader)) {
-            Logger::err("Failed to write cache file.");
-            m_status = Status::CacheDisabled;
-            return;
-          }
+      if (!batch.empty()) {
+        if (!writeShaderBatch(batch)) {
+          Logger::err("Failed to write cache file.");
+          m_status = Status::CacheDisabled;
+          return;
         }
 
-        localQueue.clear();
-
-        m_binFile.flush();
-        m_lutFile.flush();
+        batch.clear();
       }
     }
   }

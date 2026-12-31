@@ -253,6 +253,11 @@ namespace dxvk::util {
 
   }
 
+  File::File(Rc<FileIface> impl)
+  : m_impl(std::move(impl)) {
+
+  }
+
   File::File(File&& other)
   : m_impl(std::move(other.m_impl)) {
 

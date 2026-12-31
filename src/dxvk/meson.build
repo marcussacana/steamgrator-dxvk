@@ -44,6 +44,7 @@ dxvk_shaders = files([
   'shaders/dxvk_image_to_buffer_f.comp',
 
   'shaders/dxvk_mipgen.comp',
+  'shaders/dxvk_resize_bc.comp',
 
   'shaders/dxvk_present_frag.frag',
   'shaders/dxvk_present_frag_blit.frag',
@@ -105,6 +106,7 @@ dxvk_src = [
   'dxvk_meta_clear.cpp',
   'dxvk_meta_copy.cpp',
   'dxvk_meta_mipgen.cpp',
+  'dxvk_meta_resize.cpp',
   'dxvk_meta_resolve.cpp',
   'dxvk_options.cpp',
   'dxvk_pipelayout.cpp',
@@ -118,12 +120,15 @@ dxvk_src = [
   'dxvk_shader_io.cpp',
   'dxvk_shader_ir.cpp',
   'dxvk_shader_key.cpp',
+  'dxvk_shader_spill.cpp',
   'dxvk_shader_spirv.cpp',
   'dxvk_signal.cpp',
   'dxvk_sparse.cpp',
   'dxvk_staging.cpp',
   'dxvk_stats.cpp',
   'dxvk_swapchain_blitter.cpp',
+  'dxvk_toast.cpp',
+  'dxvk_toast_card.cpp',
   'dxvk_unbound.cpp',
   'dxvk_util.cpp',
 

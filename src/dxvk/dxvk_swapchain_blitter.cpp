@@ -21,6 +21,8 @@ namespace dxvk {
 
 
   DxvkSwapchainBlitter::~DxvkSwapchainBlitter() {
+    toast::Overlay::get().release(this);
+
     auto vk = m_device->vkd();
 
     for (const auto& p : m_pipelines)
@@ -63,6 +65,8 @@ namespace dxvk {
 
     if (m_cursorBuffer)
       uploadCursorImage(ctx);
+
+    updateToast(ctx, dstView);
 
     // If we can't do proper blending, render the HUD into a separate image
     bool composite = needsComposition(dstView);
@@ -118,8 +122,13 @@ namespace dxvk {
         m_hud->render(ctx, dstView);
 
       if (m_cursorView)
-        renderCursor(ctx, dstView);
+        renderCursor(ctx, dstView, m_cursorView, m_cursorRect);
     }
+
+    // Drawn in either case: without composition support in the output format,
+    // only the antialiased edge of the card blends slightly differently
+    if (m_toastView && m_toastFrame.visible)
+      renderCursor(ctx, dstView, m_toastView, m_toastFrame.rect);
 
     ctx->cmdEndRendering(DxvkCmdBuffer::ExecBuffer);
 
@@ -191,39 +200,7 @@ namespace dxvk {
 
       std::memcpy(m_cursorBuffer->mapPtr(0), data, bufferInfo.size);
 
-      DxvkImageCreateInfo imageInfo = { };
-      imageInfo.type = VK_IMAGE_TYPE_2D;
-      imageInfo.format = format;
-      imageInfo.sampleCount = VK_SAMPLE_COUNT_1_BIT;
-      imageInfo.extent = { extent.width, extent.height, 1u };
-      imageInfo.numLayers = 1u;
-      imageInfo.mipLevels = 1u;
-      imageInfo.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT
-                      | VK_IMAGE_USAGE_TRANSFER_SRC_BIT
-                      | VK_IMAGE_USAGE_SAMPLED_BIT;
-      imageInfo.stages = VK_PIPELINE_STAGE_TRANSFER_BIT
-                       | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
-      imageInfo.access = VK_ACCESS_TRANSFER_WRITE_BIT
-                       | VK_ACCESS_TRANSFER_READ_BIT
-                       | VK_ACCESS_SHADER_READ_BIT;
-      imageInfo.tiling = VK_IMAGE_TILING_OPTIMAL;
-      imageInfo.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-      imageInfo.colorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
-      imageInfo.debugName = "Swapchain cursor";
-
-      m_cursorImage = m_device->createImage(imageInfo, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-
-      DxvkImageViewKey viewInfo = { };
-      viewInfo.viewType = VK_IMAGE_VIEW_TYPE_2D;
-      viewInfo.usage = VK_IMAGE_USAGE_SAMPLED_BIT;
-      viewInfo.format = format;
-      viewInfo.aspects = VK_IMAGE_ASPECT_COLOR_BIT;
-      viewInfo.mipIndex = 0u;
-      viewInfo.mipCount = 1u;
-      viewInfo.layerIndex = 0u;
-      viewInfo.layerCount = 1u;
-
-      m_cursorView = m_cursorImage->createView(viewInfo);
+      createOverlayTexture(extent, format, "Swapchain cursor", m_cursorImage, m_cursorView);
     } else {
       // Destroy cursor image
       m_cursorBuffer = nullptr;
@@ -496,13 +473,15 @@ namespace dxvk {
 
   void DxvkSwapchainBlitter::renderCursor(
     const Rc<DxvkCommandList>&        ctx,
-    const Rc<DxvkImageView>&          dstView) {
-    if (!m_cursorRect.extent.width || !m_cursorRect.extent.height)
+    const Rc<DxvkImageView>&          dstView,
+    const Rc<DxvkImageView>&          cursorView,
+          VkRect2D                    cursorRect) {
+    if (!cursorRect.extent.width || !cursorRect.extent.height)
       return;
 
     if (unlikely(m_device->debugFlags().test(DxvkDebugFlag::Capture))) {
       ctx->cmdBeginDebugUtilsLabel(DxvkCmdBuffer::ExecBuffer,
-        vk::makeLabel(0xdcc0f0, "Software cursor"));
+        vk::makeLabel(0xdcc0f0, "Software cursor or notification"));
     }
 
     VkExtent3D dstExtent = dstView->mipLevelExtent(0u);
@@ -529,20 +508,20 @@ namespace dxvk {
 
     VkPipeline pipeline = getCursorPipeline(key);
 
-    VkExtent3D cursorExtent = m_cursorImage->info().extent;
+    VkExtent3D cursorExtent = cursorView->image()->info().extent;
 
     DxvkDescriptorWrite imageDescriptor = { };
     imageDescriptor.descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
-    imageDescriptor.descriptor = m_cursorView->getDescriptor();
+    imageDescriptor.descriptor = cursorView->getDescriptor();
 
     CursorPushConstants args = { };
     args.dstExtent = { dstExtent.width, dstExtent.height };
-    args.cursorOffset = m_cursorRect.offset;
-    args.cursorExtent = m_cursorRect.extent;
+    args.cursorOffset = cursorRect.offset;
+    args.cursorExtent = cursorRect.extent;
     args.sampler = m_samplerCursorNearest->getDescriptor().samplerIndex;
 
-    if (m_cursorRect.extent.width != cursorExtent.width
-     || m_cursorRect.extent.height != cursorExtent.height)
+    if (cursorRect.extent.width != cursorExtent.width
+     || cursorRect.extent.height != cursorExtent.height)
       args.sampler = m_samplerCursorLinear->getDescriptor().samplerIndex;
 
     ctx->cmdBindPipeline(DxvkCmdBuffer::ExecBuffer,
@@ -556,7 +535,68 @@ namespace dxvk {
     if (unlikely(m_device->debugFlags().test(DxvkDebugFlag::Capture)))
       ctx->cmdEndDebugUtilsLabel(DxvkCmdBuffer::ExecBuffer);
 
-    ctx->track(m_cursorImage, DxvkAccess::Write);
+    ctx->track(cursorView->image(), DxvkAccess::Write);
+  }
+
+
+  void DxvkSwapchainBlitter::updateToast(
+    const Rc<DxvkCommandList>&        ctx,
+    const Rc<DxvkImageView>&          dstView) {
+    toast::Overlay& overlay = toast::Overlay::get();
+
+    if (likely(!overlay.active() && !m_toastView))
+      return;
+
+    // With almost no memory left any step may fail. That costs the notification, never the game's frame.
+    try {
+      const VkExtent3D extent = dstView->mipLevelExtent(0);
+
+      toast::Card card;
+      m_toastFrame = overlay.update(this, m_device.ptr(), { extent.width, extent.height }, card);
+
+      if (m_toastFrame.changed) {
+        // Everything renderCursor creates on first use, while failing is still harmless
+        DxvkCursorPipelineKey key = { };
+        key.dstFormat = dstView->info().format;
+        key.dstSpace = dstView->image()->info().colorSpace;
+        getCursorPipeline(key);
+
+        DxvkBufferCreateInfo bufferInfo = { };
+        bufferInfo.size = card.rgba.size();
+        bufferInfo.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+        bufferInfo.stages = VK_PIPELINE_STAGE_TRANSFER_BIT;
+        bufferInfo.access = VK_ACCESS_TRANSFER_READ_BIT;
+
+        // Tests only: a size no machine has the memory for
+        if (unlikely(env::getEnvVar("STEAMGRATOR_OVERLAY_FAIL") == "1"))
+          bufferInfo.size = VkDeviceSize(1) << 40;
+
+        Rc<DxvkBuffer> buffer = m_device->createBuffer(bufferInfo,
+          VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+
+        std::memcpy(buffer->mapPtr(0), card.rgba.data(), card.rgba.size());
+
+        createOverlayTexture({ card.width, card.height },
+          VK_FORMAT_R8G8B8A8_SRGB, "Achievement notification", m_toastImage, m_toastView);
+        m_toastView->getDescriptor();
+
+        uploadTexture(ctx, m_toastImage, buffer);
+        return;
+      }
+    } catch (const DxvkError& e) {
+      Logger::warn(str::format("Achievement notification skipped: ", e.message()));
+      overlay.drop(this);
+      m_toastFrame = toast::Frame();
+    } catch (const std::bad_alloc&) {
+      overlay.drop(this);
+      m_toastFrame = toast::Frame();
+    }
+
+    if (!m_toastFrame.visible) {
+      // Frames in flight keep their own references
+      m_toastImage = nullptr;
+      m_toastView = nullptr;
+    }
   }
 
 
@@ -603,6 +643,48 @@ namespace dxvk {
     const Rc<DxvkCommandList>&        ctx) {
     uploadTexture(ctx, m_cursorImage, m_cursorBuffer);
     m_cursorBuffer = nullptr;
+  }
+
+
+  void DxvkSwapchainBlitter::createOverlayTexture(
+          VkExtent2D                  extent,
+          VkFormat                    format,
+    const char*                       name,
+          Rc<DxvkImage>&              image,
+          Rc<DxvkImageView>&          view) {
+    DxvkImageCreateInfo imageInfo = { };
+    imageInfo.type = VK_IMAGE_TYPE_2D;
+    imageInfo.format = format;
+    imageInfo.sampleCount = VK_SAMPLE_COUNT_1_BIT;
+    imageInfo.extent = { extent.width, extent.height, 1u };
+    imageInfo.numLayers = 1u;
+    imageInfo.mipLevels = 1u;
+    imageInfo.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT
+                    | VK_IMAGE_USAGE_TRANSFER_SRC_BIT
+                    | VK_IMAGE_USAGE_SAMPLED_BIT;
+    imageInfo.stages = VK_PIPELINE_STAGE_TRANSFER_BIT
+                     | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+    imageInfo.access = VK_ACCESS_TRANSFER_WRITE_BIT
+                     | VK_ACCESS_TRANSFER_READ_BIT
+                     | VK_ACCESS_SHADER_READ_BIT;
+    imageInfo.tiling = VK_IMAGE_TILING_OPTIMAL;
+    imageInfo.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    imageInfo.colorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
+    imageInfo.debugName = name;
+
+    image = m_device->createImage(imageInfo, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+
+    DxvkImageViewKey viewInfo = { };
+    viewInfo.viewType = VK_IMAGE_VIEW_TYPE_2D;
+    viewInfo.usage = VK_IMAGE_USAGE_SAMPLED_BIT;
+    viewInfo.format = format;
+    viewInfo.aspects = VK_IMAGE_ASPECT_COLOR_BIT;
+    viewInfo.mipIndex = 0u;
+    viewInfo.mipCount = 1u;
+    viewInfo.layerIndex = 0u;
+    viewInfo.layerCount = 1u;
+
+    view = image->createView(viewInfo);
   }
 
 

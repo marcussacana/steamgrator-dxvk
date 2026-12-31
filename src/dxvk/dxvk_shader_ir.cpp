@@ -4,6 +4,7 @@
 
 #include <util/util_log.h>
 
+#include "dxvk_shader_cache.h"
 #include "dxvk_shader_ir.h"
 
 namespace dxvk {
@@ -1651,7 +1652,7 @@ namespace dxvk {
     m_layout      (std::move(layout)),
     m_ir          (std::move(ir)),
     m_convertedIr (true),
-    m_metadata    (std::move(metadata)) {
+    m_metadata    (std::make_unique<DxvkShaderMetadata>(std::move(metadata))) {
 
   }
 
@@ -1664,7 +1665,12 @@ namespace dxvk {
   DxvkShaderMetadata DxvkIrShader::getShaderMetadata() {
     convertIr("getShaderMetadata()");
 
-    return m_metadata;
+    return *m_metadata;
+  }
+
+
+  void DxvkIrShader::setCache(Rc<DxvkShaderCache> cache) {
+    m_cache = std::move(cache);
   }
 
 
@@ -1686,13 +1692,13 @@ namespace dxvk {
     // Fix up shader I/O based on shader linkage
     { dxbc_spv::ir::LowerIoPass ioPass(irBuilder);
       if (linkage) {
-        if (m_metadata.stage == VK_SHADER_STAGE_FRAGMENT_BIT && linkage->fsFlatShading && m_info.flatShadingInputs)
+        if (m_metadata->stage == VK_SHADER_STAGE_FRAGMENT_BIT && linkage->fsFlatShading && m_info.flatShadingInputs)
           ioPass.enableFlatInterpolation(m_info.flatShadingInputs);
 
-        if (m_metadata.stage == VK_SHADER_STAGE_GEOMETRY_BIT && linkage->inputTopology != m_metadata.inputTopology)
+        if (m_metadata->stage == VK_SHADER_STAGE_GEOMETRY_BIT && linkage->inputTopology != m_metadata->inputTopology)
           ioPass.changeGsInputPrimitiveType(convertPrimitiveType(linkage->inputTopology));
 
-        if (m_metadata.stage == VK_SHADER_STAGE_FRAGMENT_BIT && linkage->fsDualSrcBlend) {
+        if (m_metadata->stage == VK_SHADER_STAGE_FRAGMENT_BIT && linkage->fsDualSrcBlend) {
           dxbc_spv::ir::IoMap io = { };
           io.add(dxbc_spv::ir::IoLocation(dxbc_spv::ir::IoEntryType::ePerVertex, 0u, 0xfu), dxbc_spv::ir::IoSemantic());
           io.add(dxbc_spv::ir::IoLocation(dxbc_spv::ir::IoEntryType::ePerVertex, 1u, 0xfu), dxbc_spv::ir::IoSemantic());
@@ -1700,9 +1706,9 @@ namespace dxvk {
           ioPass.resolveUnusedOutputs(io);
         }
 
-        if (m_metadata.stage == VK_SHADER_STAGE_FRAGMENT_BIT) {
+        if (m_metadata->stage == VK_SHADER_STAGE_FRAGMENT_BIT) {
           std::array<dxbc_spv::ir::IoOutputSwizzle, 8u> swizzles = { };
-          uint32_t outputMask = m_metadata.outputs.computeMask();
+          uint32_t outputMask = m_metadata->outputs.computeMask();
 
           for (auto i : bit::BitMask(outputMask))
             swizzles.at(i) = convertOutputSwizzle(linkage->rtSwizzles.at(i));
@@ -1710,10 +1716,10 @@ namespace dxvk {
           ioPass.swizzleOutputs(swizzles.size(), swizzles.data());
         }
 
-        bool matchSemantics = linkage->semanticIo && m_metadata.flags.test(DxvkShaderFlag::SemanticIo);
+        bool matchSemantics = linkage->semanticIo && m_metadata->flags.test(DxvkShaderFlag::SemanticIo);
 
-        if (m_metadata.stage != VK_SHADER_STAGE_COMPUTE_BIT && !DxvkShaderIo::checkStageCompatibility(
-            m_metadata.stage, m_metadata.inputs, linkage->prevStage, linkage->prevStageOutputs, matchSemantics)) {
+        if (m_metadata->stage != VK_SHADER_STAGE_COMPUTE_BIT && !DxvkShaderIo::checkStageCompatibility(
+            m_metadata->stage, m_metadata->inputs, linkage->prevStage, linkage->prevStageOutputs, matchSemantics)) {
           auto prevStageIoMap = convertIoMap(linkage->prevStageOutputs, linkage->prevStage);
 
           if (matchSemantics)
@@ -1722,14 +1728,14 @@ namespace dxvk {
           ioPass.resolveMismatchedIo(convertShaderStage(linkage->prevStage), prevStageIoMap);
         }
 
-        if (m_metadata.stage == VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT)
-          ioPass.resolvePatchConstantLocations(convertIoMap(m_metadata.outputs, m_metadata.stage));
+        if (m_metadata->stage == VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT)
+          ioPass.resolvePatchConstantLocations(convertIoMap(m_metadata->outputs, m_metadata->stage));
 
-        if (m_metadata.stage == VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT)
+        if (m_metadata->stage == VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT)
           ioPass.resolvePatchConstantLocations(convertIoMap(linkage->prevStageOutputs, linkage->prevStage));
       }
 
-      if (m_metadata.stage == VK_SHADER_STAGE_FRAGMENT_BIT && m_info.options.flags.test(DxvkShaderCompileFlag::EnableSampleRateShading))
+      if (m_metadata->stage == VK_SHADER_STAGE_FRAGMENT_BIT && m_info.options.flags.test(DxvkShaderCompileFlag::EnableSampleRateShading))
         ioPass.enableSampleInterpolation();
     }
 
@@ -1784,7 +1790,7 @@ namespace dxvk {
     options.maxCbvCount = m_info.options.maxUniformBufferCount;
 
     // Build final SPIR-V binary
-    DxvkShaderResourceMapping mapping(m_metadata.stage, bindings);
+    DxvkShaderResourceMapping mapping(m_metadata->stage, bindings);
 
     dxbc_spv::spirv::SpirvBuilder spirvBuilder(irBuilder, mapping, options);
     spirvBuilder.buildSpirvBinary();
@@ -1841,6 +1847,11 @@ namespace dxvk {
     m_baseIr = nullptr;
 
     m_convertedIr.store(true, std::memory_order_release);
+
+    if (m_cache) {
+      Rc<DxvkShaderCache> cache = std::move(m_cache);
+      cache->addShader(this);
+    }
 
     // Need to do this *after* marking the conversion as done since lowering
     // to SPIR-V itself will otherwise call into this method again
@@ -1916,7 +1927,7 @@ namespace dxvk {
     DxvkIrLowerBindingModelPass lowerBindingModelPass(builder, *m_baseIr, m_info);
     lowerBindingModelPass.run();
 
-    m_metadata = lowerBindingModelPass.getMetadata();
+    m_metadata = std::make_unique<DxvkShaderMetadata>(lowerBindingModelPass.getMetadata());
     m_layout = lowerBindingModelPass.getLayout();
 
     serializeIr(builder);

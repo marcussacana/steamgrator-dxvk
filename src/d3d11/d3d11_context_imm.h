@@ -5,6 +5,7 @@
 #include "../util/sync/sync_signal.h"
 
 #include "d3d11_context.h"
+#include "d3d11_map_shadow.h"
 #include "d3d11_state_object.h"
 #include "d3d11_video.h"
 
@@ -118,6 +119,8 @@ namespace dxvk {
     uint64_t                m_csSeqNum = 0ull;
 
     uint32_t                m_mappedImageCount = 0u;
+
+    D3D11MapShadow          m_mapShadow;  // Switch 2: cached shadows of mapped memory
 
     Rc<sync::CallbackFence> m_submissionFence;
     uint64_t                m_submissionId = 0ull;

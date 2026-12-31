@@ -335,6 +335,12 @@ namespace dxvk {
     D3DDDI_OPENALLOCATIONINFO2 alloc = { };
     HANDLE sharedHandle = INVALID_HANDLE_VALUE;
 
+    // Steamgrator: the driver may not have the extension
+    if (!vk->vkGetMemoryWin32HandleKHR) {
+      Logger::warn("DxvkMemoryAllocator::createImageResource: no vkGetMemoryWin32HandleKHR, memory not shared");
+      return;
+    }
+
     if (vk->vkGetMemoryWin32HandleKHR(vk->device(), &handleInfo, &sharedHandle) != VK_SUCCESS) {
       Logger::warn("DxvkMemoryAllocator::createImageResource: Failed to get shared handle for memory");
     } else if (handleInfo.handleType & VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_KMT_BIT) {

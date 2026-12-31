@@ -45,6 +45,22 @@ namespace dxvk {
   }
 
 
+  void DxvkPipelineWorkers::runTask(
+          std::function<void ()>          task) {
+    std::unique_lock lock(m_lock);
+    this->startWorkers();
+
+    m_tasks.push(std::move(task));
+    notifyWorkers(DxvkPipelinePriority::High);
+  }
+
+
+  size_t DxvkPipelineWorkers::queuedLibraryCount() {
+    std::unique_lock lock(m_lock);
+    return m_buckets[uint32_t(DxvkPipelinePriority::Normal)].queue.size();
+  }
+
+
   void DxvkPipelineWorkers::stopWorkers() {
     { std::unique_lock lock(m_lock);
 
@@ -134,12 +150,19 @@ namespace dxvk {
 
     while (true) {
       PipelineEntry entry;
+      std::function<void ()> task;
 
       { std::unique_lock lock(m_lock);
         auto& bucket = m_buckets[maxPriorityIndex];
 
         bucket.idleWorkers += 1;
-        bucket.cond.wait(lock, [this, maxPriorityIndex, &entry] {
+        bucket.cond.wait(lock, [this, maxPriorityIndex, &entry, &task] {
+          if (!m_tasks.empty()) {
+            task = std::move(m_tasks.front());
+            m_tasks.pop();
+            return true;
+          }
+
           // Attempt to fetch a work item from the
           // highest-priority queue that is not empty
           for (uint32_t i = 0; i <= maxPriorityIndex; i++) {
@@ -159,6 +182,11 @@ namespace dxvk {
         // more important in this case.
         if (!m_workersRunning)
           break;
+      }
+
+      if (task) {
+        task();
+        continue;
       }
 
       if (entry.pipelineLibrary) {
@@ -297,6 +325,13 @@ namespace dxvk {
   
   void DxvkPipelineManager::registerShader(
     const Rc<DxvkShader>&         shader) {
+    // The library alone takes 13 kB, and compiling it takes memory that is
+    // never freed. requestCompileShader creates it once the shader is bound.
+    int32_t limit = m_device->config().maxQueuedShaders;
+
+    if (limit > 0 && m_workers.queuedLibraryCount() >= size_t(limit))
+      return;
+
     DxvkShaderPipelineLibraryKey key;
     key.addShader(shader);
 
